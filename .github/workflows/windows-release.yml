@@ -1,0 +1,208 @@
+name: Windows portable release
+
+on:
+  workflow_dispatch:
+  push:
+    tags:
+      - 'v[0-9]+.[0-9]+.[0-9]+'
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    if: github.event_name == 'workflow_dispatch' || (github.event.created && !github.event.deleted)
+    runs-on: windows-2022
+    timeout-minutes: 45
+    outputs:
+      artifact: ${{ steps.upload.outputs.artifact-id }}
+      commit: ${{ steps.meta.outputs.commit }}
+    steps:
+      - name: Check out current main or the exact tag push
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          ref: ${{ github.event_name == 'workflow_dispatch' && 'refs/heads/main' || github.sha }}
+          persist-credentials: false
+
+      - name: Verify version and select archive name
+        id: meta
+        shell: pwsh
+        run: |
+          $sha = git rev-parse HEAD
+          if ($LASTEXITCODE -ne 0 -or $sha -cnotmatch '^[a-f0-9]{40}$') { throw 'Missing checkout SHA' }
+          $cmake = Get-Content CMakeLists.txt -Raw
+          if ($cmake -notmatch '(?im)^\s*project\s*\(\s*JustDid\s+VERSION\s+([0-9]+\.[0-9]+\.[0-9]+)(?=\s|\))') {
+            throw 'Expected project(JustDid VERSION X.Y.Z ...) in CMakeLists.txt'
+          }
+          $version = $Matches[1]
+          if ($version -notmatch '^(0|[1-9][0-9]*)(\.(0|[1-9][0-9]*)){2}$') { throw 'Invalid release version' }
+          $rc = Get-Content src/app.rc -Raw
+          $numeric = ($version.Split('.') -join '\s*,\s*') + '\s*,\s*0'
+          foreach ($field in 'FileVersion', 'ProductVersion') {
+            if ($rc -notmatch "(?im)^\s*$field\s+$numeric\s*$" -or
+                $rc -notmatch ('(?im)^\s*VALUE\s+"' + $field + '"\s*,\s*"' + [regex]::Escape($version) + '"\s*$')) {
+              throw "src/app.rc $field does not match CMake $version"
+            }
+          }
+          $stem = "JustDid_v$version"
+          if ($env:GITHUB_EVENT_NAME -eq 'push') {
+            if ($env:GITHUB_REF -cne "refs/tags/v$version") { throw "Tag must match v$version" }
+            $target = git rev-parse --verify "$env:GITHUB_SHA^{commit}"
+            if ($LASTEXITCODE -ne 0 -or $target -ne $sha) { throw 'Unexpected tag checkout' }
+          } else {
+            $stem += '_' + $sha.Substring(0, 12)
+          }
+          "version=$version", "commit=$sha", "stem=${stem}_portable" >> $env:GITHUB_OUTPUT
+          "Building $stem at $sha" >> $env:GITHUB_STEP_SUMMARY
+
+      - name: Skip rebuilding previously published versions
+        if: github.event_name == 'push'
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $tags = gh api --paginate "repos/$env:GITHUB_REPOSITORY/releases?per_page=100" --jq '.[].tag_name'
+          if ($LASTEXITCODE -ne 0) { throw 'Cannot check existing releases' }
+          if ($tags -contains $env:GITHUB_REF_NAME) { throw 'Release already exists; use a new tag' }
+
+      - name: Install Qt 6.8.3 for MSVC 2022 x64
+        uses: jurplel/install-qt-action@b344308e4483fc892e0d27b3cd1b173ebdd95f06 # v4
+        with:
+          version: '6.8.3'
+          host: windows
+          target: desktop
+          arch: win64_msvc2022_64
+          modules: 'qthttpserver qtwebsockets'
+
+      - name: Configure, build Release, run CTest and package
+        shell: pwsh
+        env:
+          VERSION: ${{ steps.meta.outputs.version }}
+          STEM: ${{ steps.meta.outputs.stem }}
+        run: |
+          $env:JUSTDID_CMAKE = (Get-Command cmake.exe).Source
+          $env:JUSTDID_WINDEPLOYQT = Join-Path $env:QT_ROOT_DIR 'bin/windeployqt.exe'
+          ./scripts/package.ps1 -Version $env:VERSION -QtRoot $env:QT_ROOT_DIR -RunTests
+          $zip = Get-Item "dist/JustDid_v$($env:VERSION)_portable.zip" -ErrorAction Stop
+          $name = "$env:STEM.zip"
+          if ($zip.Name -ne $name) { Rename-Item -LiteralPath $zip.FullName -NewName $name }
+          $hash = (Get-FileHash "dist/$name" -Algorithm SHA256).Hash.ToLowerInvariant()
+          "$hash  $name`n" | Set-Content "dist/$name.sha256" -Encoding ascii -NoNewline
+
+      - name: Upload only the portable ZIP and checksum
+        id: upload
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: ${{ steps.meta.outputs.stem }}
+          path: |
+            dist/${{ steps.meta.outputs.stem }}.zip
+            dist/${{ steps.meta.outputs.stem }}.zip.sha256
+          if-no-files-found: error
+          compression-level: 0
+
+  smoke:
+    needs: build
+    # Fresh runner: no source checkout, Qt installation or build directory.
+    runs-on: windows-2022
+    timeout-minutes: 10
+    permissions: {}
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          artifact-ids: ${{ needs.build.outputs.artifact }}
+          merge-multiple: true
+          digest-mismatch: error
+
+      - name: Verify archive and start the unpacked app
+        shell: pwsh
+        run: |
+          $zip = @(Get-ChildItem -File -Filter '*.zip')
+          if ($zip.Count -ne 1 -or $zip[0].Name -cnotmatch '^JustDid_v([0-9]+\.[0-9]+\.[0-9]+)(_[a-f0-9]{12})?_portable\.zip$') {
+            throw 'Expected one portable ZIP'
+          }
+          $version = $Matches[1]
+          $name = $zip[0].Name
+          $hash = (Get-FileHash $name -Algorithm SHA256).Hash.ToLowerInvariant()
+          if ((Get-Content "$name.sha256" -Raw).Trim() -cne "$hash  $name") { throw 'Checksum mismatch' }
+
+          $root = "JustDid_v$version"
+          $archive = [IO.Compression.ZipFile]::OpenRead($zip[0].FullName)
+          try {
+            foreach ($entry in $archive.Entries) {
+              $path = $entry.FullName.Replace('\','/')
+              if (!$path.StartsWith("$root/") -or
+                  $path -match '(^|/)(\.{1,2}|data|just-did-data|logs|qmltooling)(/|$)|:|/(config\.ya?ml|qr_debug\.png|[^/]*\.(log|db|db-shm|db-wal))$') {
+                throw "Unexpected archive entry: $path"
+              }
+            }
+          } finally { $archive.Dispose() }
+          $dest = Join-Path $env:RUNNER_TEMP 'justdid-smoke'
+          Expand-Archive -LiteralPath $name -DestinationPath $dest
+          $dir = Join-Path $dest $root
+          $required = 'JustDid.exe','qml/main.qml','platforms/qwindows.dll','sqldrivers/qsqlite.dll',
+            'Qt6Core.dll','Qt6HttpServer.dll','Qt6WebSockets.dll','Qt6Quick.dll','Qt6Sql.dll',
+            'msvcp140.dll','vcruntime140.dll','vcruntime140_1.dll'
+          foreach ($file in $required) {
+            if (!(Test-Path "$dir/$file" -PathType Leaf)) { throw "Missing $file" }
+          }
+          $exe = Get-Item "$dir/JustDid.exe"
+          if ($exe.VersionInfo.FileVersion -ne $version -or $exe.VersionInfo.ProductVersion -ne $version) {
+            throw 'Packaged EXE version mismatch'
+          }
+
+          $env:PATH = "$env:SystemRoot\System32;$env:SystemRoot"
+          Remove-Item Env:QT_PLUGIN_PATH,Env:QML_IMPORT_PATH,Env:QML2_IMPORT_PATH -ErrorAction SilentlyContinue
+          $env:QT_QUICK_BACKEND = 'software'
+          $app = Start-Process -FilePath $exe.FullName -WorkingDirectory $dir -WindowStyle Hidden -PassThru
+          try {
+            if ($app.WaitForExit(8000)) { throw "Startup failed (exit $($app.ExitCode))" }
+            if (!(Test-Path "$dir/just-did-data/just_do.db") -or !(Test-Path "$dir/qt_debug.log")) {
+              throw 'SQLite or QML initialization did not complete'
+            }
+            if (Select-String -Path "$dir/qt_debug.log" -Pattern 'failed to load component|module .* is not installed' -Quiet) {
+              throw 'QML load error'
+            }
+          } finally {
+            if (!$app.HasExited) { $app.Kill() }
+            if (Test-Path "$dir/qt_debug.log") { Get-Content "$dir/qt_debug.log" -Tail 30 }
+          }
+
+  publish:
+    needs: [build, smoke]
+    if: github.event_name == 'push' && github.event.created && !github.event.deleted
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    concurrency:
+      group: windows-release-${{ github.ref }}
+      cancel-in-progress: false
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          artifact-ids: ${{ needs.build.outputs.artifact }}
+          merge-multiple: true
+          digest-mismatch: error
+          path: assets
+
+      - name: Check remote tag and create a new release without overwriting assets
+        shell: bash
+        working-directory: assets
+        env:
+          GH_TOKEN: ${{ github.token }}
+          BUILT_COMMIT: ${{ needs.build.outputs.commit }}
+        run: |
+          set -euo pipefail
+          tag="$GITHUB_REF_NAME"
+          [[ "$tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          zip="JustDid_${tag}_portable.zip"
+          sha256sum "$zip" | cmp - "$zip.sha256"
+          api="repos/$GITHUB_REPOSITORY"
+          existing=$(gh api --paginate "$api/releases?per_page=100" --jq '.[].tag_name')
+          if grep -Fxq "$tag" <<< "$existing"; then
+            echo "Release $tag already exists; refusing to replace it." >&2
+            exit 1
+          fi
+          remote=$(gh api "$api/commits/tags/$tag" --jq '.sha')
+          [[ "$remote" == "$BUILT_COMMIT" ]] || { echo "Tag changed during build" >&2; exit 1; }
+          gh release create "$tag" --repo "$GITHUB_REPOSITORY" --verify-tag --generate-notes "$zip" "$zip.sha256"

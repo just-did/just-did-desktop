@@ -101,14 +101,36 @@ cmake --build build --config Release
 
 ## 打包发布
 
+### 本地 Windows x64 绿色包
+
+原命令不变，在仓库根目录执行：
+
 ```powershell
-powershell -ExecutionPolicy Bypass -File scripts/package.ps1 [-Version 1.1.1]
+powershell -ExecutionPolicy Bypass -File scripts/package.ps1
 ```
 
-四步流水线：编译 → windeployqt 部署 Qt 运行库 → 组装暂存目录（自动剔除 `config.yml`、`just-did-data/`、`just_do.db`、`data/`、`logs/` 等运行时脏数据）→ 压缩。产物为 `dist/JustDid_v<版本>_portable.zip`，解压即用。
+脚本会配置并构建 Release，再用 **同一套 Qt** 的 `windeployqt` 部署 Qt DLL、QML、Windows 平台和 SQLite 插件。以前需要先编译出 `JustDid.exe`；现在首次直接运行打包脚本即可。默认使用独立的 `build/portable/`，不覆盖原 `build/src/Release/`。打包需 CMake 3.21+（Visual Studio 2022 生成器）、MSVC x64 运行库和 Qt 套件；首次配置仍需联网下载 CMake 依赖。
 
-- 版本号需与 `src/app.rc` 的 VERSIONINFO 同步修改
-- 打包工具路径自动探测（VS 内置 CMake 经 vswhere 定位、Qt 套件在常见目录扫描取最高版本），也可用环境变量显式指定：`JUSTDID_CMAKE`、`JUSTDID_WINDEPLOYQT`
+- 默认输出 `dist/JustDid_v<版本>_portable.zip`。解压整个目录后双击 `JustDid.exe`，不要只复制 EXE。脚本只保留新 ZIP，自动清理它本次创建的暂存目录，不覆盖已有的解压目录。包里不包含本机配置、日志、日报、数据库或开发产物；不改变已有的用户数据存储方式。
+- 默认取 `CMakeLists.txt` 的版本，原有 `-Version` 参数仍保留，可覆盖**本地产物文件名**，不会改 EXE 的内嵌版本。正式发布时同步更新 `CMakeLists.txt` 和 `src/app.rc` 的版本。
+- 加 `-RunTests` 在打包前运行 CTest。可用 `-QtRoot` 指定 Qt 套件根目录、用 `-BuildDir` 和 `-DistDir` 指定构建和输出目录；现有的 `JUSTDID_CMAKE` 和 `JUSTDID_WINDEPLOYQT` 环境变量仍支持。重复打包会复用匹配的构建缓存；若更换 Qt、VS 套件或缓存不匹配，用新的 `-BuildDir`，脚本不会删除已有构建目录。示例：
+
+```powershell
+powershell -ExecutionPolicy Bypass -File scripts/package.ps1 -RunTests -QtRoot D:/Qt/6.8.3/msvc2022_64
+```
+
+### GitHub Actions
+
+| 触发方式 | 构建的代码 | 下载位置 |
+| --- | --- | --- |
+| 在 **Windows portable release** 工作流点 **Run workflow** | 远端 `main` 在检出时的最新提交，与触发页面所选分支无关 | 该次运行的 **Artifacts**，ZIP 文件名带短提交号，并附 SHA-256；不会创建 Release |
+| 推送新正式版本标签（如 `v1.1.2`） | 标签指向的提交 | 测试通过后发布到同名 **GitHub Release**，附绿色 ZIP 和 SHA-256 |
+
+先把工作流合入 `main`；打正式标签前确认对应提交已包含工作流。标签的版本号必须与 CMake 和 EXE 资源版本一致。不要移动旧标签或用重跑覆盖已发布的资产。当前只生成绿色 ZIP，不生成安装包。
+
+工作流会在另一台没有安装 Qt 套件的 Windows Runner 上解压并检查应用能否启动。首次公开发布前，仍建议把 ZIP 拷到没装 Qt、Visual Studio 的 Windows 10/11，解压运行，新增一条测试记录、退出再打开核对记录。不要用自己的日报目录做该验收。
+
+**公开分发前**：先确认 Qt HTTP Server 及整个二进制包所适用的许可、告示和对应源码提供义务；项目的 Apache-2.0 文件不替代依赖许可。参见 [Qt 官方许可说明](https://www.qt.io/development/open-source-lgpl-obligations)。核对完成前，不要推送发布标签或对外分享测试包。
 
 ## HTTP API
 
@@ -166,7 +188,8 @@ powershell -ExecutionPolicy Bypass -File scripts/package.ps1 [-Version 1.1.1]
 
 | 组件 | 许可证 |
 |------|--------|
-| Qt 6.8 | LGPL-3.0 / GPL-3.0（本项目动态链接，遵循 LGPL 条款） |
+| Qt 6.8 基础模块 | 按实际使用模块及套件随附许可核对 |
+| Qt HTTP Server 6.8.3 | [模块源码许可标记](https://github.com/qt/qthttpserver/blob/v6.8.3/src/httpserver/qhttpserver.h)：GPL-3.0-only 或 Qt 商业许可，不按 LGPL 处理 |
 | yaml-cpp | MIT |
 | minizip-ng（含 zlib） | zlib License |
 | qrcodegen（Project Nayuki） | MIT |
