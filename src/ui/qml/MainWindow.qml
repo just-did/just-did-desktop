@@ -1,446 +1,503 @@
 import QtQuick
 import QtQuick.Controls
+import QtQuick.Controls.Basic as Basic
 import QtQuick.Layouts
 
 Rectangle {
     id: root
-    function openMigration() { migrationPopup.open() }
-    color: "#ffffff"
+    color: theme.canvas
+    readonly property bool migrationLocked: !!migrationVM && migrationVM.locked
+    readonly property bool compact: height < 515
+
+    function openSettings() {
+        if (settingsPopup.visible) return
+        settingsPopup.showPage("overview")
+        settingsPopup.notice = ""
+        settingsPopup.open()
+    }
+
+    function storageUnavailableReason() {
+        if (root.migrationLocked)
+            return qsTr("迁移期间暂不能清理日记")
+        return storageCleanupVM.requestOpen(connectionVM.started)
+    }
+
+    function openSettingsChild(panel) {
+        if (panel === "storage") {
+            const reason = storageUnavailableReason()
+            if (reason !== "") {
+                settingsPopup.notice = reason
+                return
+            }
+        }
+        settingsPopup.preferredAction = panel
+        settingsPopup.showPage(panel)
+    }
+
+    function openMigration() {
+        settingsPopup.showPage("migration")
+        if (!settingsPopup.visible) settingsPopup.open()
+    }
+
+    function openStorage() {
+        if (settingsPopup.visible) {
+            root.openSettingsChild("storage")
+            return
+        }
+        const reason = storageUnavailableReason()
+        if (reason !== "") {
+            toastVM.show(reason)
+        } else {
+            settingsPopup.showPage("storage")
+            settingsPopup.open()
+        }
+    }
+    JournalPalette { id: theme }
 
     ColumnLayout {
         anchors.fill: parent
-        anchors.margins: 12
-        spacing: 8
+        anchors.margins: root.compact ? 12 : 16
+        spacing: root.compact ? 10 : 12
 
-        // ==========================================
-        // Row 1: Left (reports 70%) + Right (calendar/status 30%)
-        // ==========================================
         RowLayout {
             Layout.fillWidth: true
             Layout.fillHeight: true
-            spacing: 8
+            spacing: 12
 
-            // ---- Left: Report detail panel (70%) ----
             Rectangle {
-                Layout.preferredWidth: root.width * 0.6
+                Layout.fillWidth: true
                 Layout.fillHeight: true
-                color: "#ffffff"
-                border.color: "#e0e0e0"
-                border.width: 1
-                radius: 4
+                Layout.minimumWidth: 250
+                color: theme.paper
+                border.color: theme.rule
+                radius: 12
 
                 ColumnLayout {
                     anchors.fill: parent
-                    anchors.margins: 8
-                    spacing: 4
+                    anchors.margins: root.compact ? 13 : 16
+                    spacing: 10
 
-                    // Date header
-                    Text {
-                        id: dateHeader
-                        text: timelineVM.selectedYear + "年" + timelineVM.selectedMonth + "月" + timelineVM.selectedDay + "日"
-                        font.pixelSize: 13
-                        font.bold: true
-                        color: "#333"
+                    RowLayout {
+                        Layout.fillWidth: true
+                        Label {
+                            Layout.fillWidth: true
+                            Layout.minimumWidth: 0
+                            elide: Text.ElideRight
+                            text: qsTr("%1年%2月%3日").arg(timelineVM.selectedYear)
+                                .arg(timelineVM.selectedMonth).arg(timelineVM.selectedDay)
+                            color: theme.ink
+                            font.family: theme.face
+                            font.pixelSize: root.compact ? 22 : 27
+                            font.weight: Font.DemiBold
+                        }
+                        Label {
+                            text: listView.count ? qsTr("%1 个时间点").arg(listView.count) : ""
+                            color: theme.muted
+                            font.family: theme.face
+                            font.pixelSize: 12
+                        }
                     }
 
-                    // Report list with scrollbar
-                    ListView {
-                        id: listView
+                    Rectangle {
+                        Layout.fillWidth: true
+                        Layout.preferredHeight: 1
+                        color: theme.rule
+                    }
+
+                    Item {
                         Layout.fillWidth: true
                         Layout.fillHeight: true
-                        model: recordListModel
-                        clip: true
 
-                        ScrollBar.vertical: ScrollBar {
-                            policy: ScrollBar.AsNeeded
-                            width: 4
+                        ListView {
+                            id: listView
+                            anchors.fill: parent
+                            model: recordListModel
+                            clip: true
+                            spacing: 2
+
+                            ScrollBar.vertical: ScrollBar {
+                                policy: ScrollBar.AsNeeded
+                            }
+
+                            delegate: RecordItem {
+                                required property string time
+                                required property string content
+                                width: ListView.view.width - 8
+                                timeText: time
+                                contentText: content
+                            }
                         }
 
-                        delegate: RecordItem {
-                            width: listView.width - 9
-                            timeText: time
-                            contentText: content
-                        }
-                    }
+                        Column {
+                            anchors.centerIn: parent
+                            width: parent.width
+                            spacing: 5
+                            visible: listView.count === 0
 
-                    // Empty state hint
-                    Text {
-                        anchors.centerIn: listView
-                        text: "当前日期没有记录"
-                        visible: listView.count === 0
-                        color: "#999"
-                        font.pixelSize: 13
+                            Rectangle {
+                                anchors.horizontalCenter: parent.horizontalCenter
+                                width: 32; height: 3; radius: 2
+                                color: theme.blue
+                            }
+                            Label {
+                                width: parent.width
+                                horizontalAlignment: Text.AlignHCenter
+                                text: qsTr("这天还没有日记")
+                                color: theme.ink
+                                font.family: theme.face
+                                font.pixelSize: 16
+                                font.weight: Font.DemiBold
+                            }
+                            Label {
+                                width: parent.width
+                                horizontalAlignment: Text.AlignHCenter
+                                wrapMode: Text.Wrap
+                                text: qsTr("刚做完一件事？在下方记一笔。")
+                                color: theme.muted
+                                font.family: theme.face
+                                font.pixelSize: 12
+                            }
+                        }
                     }
                 }
             }
 
-            // ---- Right: Calendar + Storage + HTTP status (30%) ----
             ColumnLayout {
-                Layout.fillWidth: true
+                Layout.preferredWidth: 220
+                Layout.minimumWidth: 205
+                Layout.maximumWidth: 240
                 Layout.fillHeight: true
-                spacing: 8
+                spacing: root.compact ? 8 : 10
 
-                // Row 1: Calendar
                 Rectangle {
+                    id: calendarPaper
                     Layout.fillWidth: true
-                    Layout.preferredHeight: 180
-                    color: "#ffffff"
-                    border.color: "#d0d0d0"
-                    border.width: 1
-                    radius: 4
+                    readonly property int padding: root.compact ? 7 : 11
+                    implicitHeight: calendarLayout.implicitHeight + padding * 2
+                    color: theme.paper
+                    radius: 12
+                    border.color: theme.rule
+
+                    ColumnLayout {
+                        id: calendarLayout
+                        anchors.fill: parent
+                        anchors.margins: calendarPaper.padding
+                        spacing: root.compact ? 2 : 4
+
+                        RowLayout {
+                            Layout.fillWidth: true
+                            spacing: 4
+                            JournalButton {
+                                text: "‹"
+                                compact: true
+                                Accessible.name: qsTr("上个月")
+                                onClicked: calendarVM.prevMonth()
+                            }
+                            Label {
+                                Layout.fillWidth: true
+                                horizontalAlignment: Text.AlignHCenter
+                                text: qsTr("%1年%2月").arg(calendarVM.currentYear).arg(calendarVM.currentMonth)
+                                color: theme.ink
+                                font.family: theme.face
+                                font.pixelSize: 14
+                                font.weight: Font.DemiBold
+                            }
+                            JournalButton {
+                                text: "›"
+                                compact: true
+                                Accessible.name: qsTr("下个月")
+                                enabled: calendarVM.canGoNext
+                                onClicked: calendarVM.nextMonth()
+                            }
+                        }
+
+                        Row {
+                            Layout.alignment: Qt.AlignHCenter
+                            Repeater {
+                                model: [qsTr("日"), qsTr("一"), qsTr("二"), qsTr("三"), qsTr("四"), qsTr("五"), qsTr("六")]
+                                delegate: Label {
+                                    required property string modelData
+                                    width: calendarGrid.cellWidth
+                                    height: root.compact ? 16 : 19
+                                    horizontalAlignment: Text.AlignHCenter
+                                    verticalAlignment: Text.AlignVCenter
+                                    text: modelData
+                                    color: theme.muted
+                                    font.family: theme.face
+                                    font.pixelSize: 11
+                                }
+                            }
+                        }
+
+                        GridView {
+                            id: calendarGrid
+                            Layout.alignment: Qt.AlignHCenter
+                            Layout.preferredWidth: cellWidth * 7
+                            Layout.preferredHeight: cellHeight * 6
+                            cellWidth: Math.floor((calendarPaper.width - calendarPaper.padding * 2) / 7)
+                            cellHeight: root.compact ? 19 : 25
+                            model: calendarModel
+                            interactive: false
+                            clip: true
+
+                            delegate: Basic.Button {
+                                id: dayCell
+                                required property int dayNumber
+                                required property bool isCurrentMonth
+                                required property bool isToday
+                                required property bool isFuture
+                                required property bool isSelected
+                                required property bool hasReport
+                                width: calendarGrid.cellWidth - 1
+                                height: calendarGrid.cellHeight - 1
+                                enabled: isCurrentMonth
+                                padding: 0
+                                text: String(dayNumber)
+                                Accessible.name: qsTr("%1日%2").arg(dayNumber).arg(hasReport ? qsTr("，有日记") : "")
+                                contentItem: Label {
+                                    text: dayCell.text
+                                    horizontalAlignment: Text.AlignHCenter
+                                    verticalAlignment: Text.AlignVCenter
+                                    color: !dayCell.isCurrentMonth ? theme.faint
+                                        : dayCell.isToday ? theme.paper
+                                        : dayCell.isFuture ? theme.faint : theme.ink
+                                    font.family: theme.face
+                                    font.pixelSize: 12
+                                    font.weight: dayCell.isToday || dayCell.isSelected ? Font.DemiBold : Font.Normal
+                                }
+                                background: Rectangle {
+                                    radius: 5
+                                    color: !dayCell.isCurrentMonth ? "transparent"
+                                        : dayCell.isToday ? theme.blue
+                                        : dayCell.isSelected || dayCell.hovered ? theme.blueWash : "transparent"
+                                    border.color: dayCell.visualFocus ? theme.blue
+                                        : dayCell.isSelected && !dayCell.isToday ? theme.blue : "transparent"
+                                    border.width: dayCell.visualFocus ? 2 : 1
+                                    Rectangle {
+                                        width: 3; height: 3; radius: 2
+                                        anchors.right: parent.right
+                                        anchors.bottom: parent.bottom
+                                        anchors.margins: 3
+                                        color: dayCell.isToday ? theme.paper : theme.blue
+                                        visible: dayCell.hasReport && dayCell.isCurrentMonth
+                                    }
+                                }
+                                onClicked: timelineVM.selectDate(calendarVM.currentYear,
+                                                                 calendarVM.currentMonth, dayNumber)
+                            }
+                        }
+                    }
+                }
+
+                Rectangle {
+                    id: toolsPaper
+                    objectName: "phoneSyncCard"
+                    Layout.fillWidth: true
+                    Layout.fillHeight: true
+                    Layout.minimumHeight: header.implicitHeight + storageRow.implicitHeight + padding * 2 + 30
+                    readonly property int padding: root.compact ? 8 : 10
+                    color: theme.paper
+                    radius: 12
+                    border.color: theme.rule
 
                     ColumnLayout {
                         anchors.fill: parent
-                        anchors.margins: 6
-                        spacing: 2
-
-                        // Month navigation
-                        RowLayout {
-                            Layout.fillWidth: true
-
-                            Text {
-                                text: "<"
-                                font.pixelSize: 14; font.bold: true
-                                color: "#008cff"
-                                MouseArea {
-                                    anchors.fill: parent
-                                    anchors.margins: -4
-                                    onClicked: calendarVM.prevMonth()
-                                }
-                            }
-                            Text {
-                                Layout.fillWidth: true
-                                text: calendarVM.currentYear + "年" + calendarVM.currentMonth + "月"
-                                horizontalAlignment: Text.AlignHCenter
-                                font.pixelSize: 10
-                                color: "#666"
-                            }
-                            Text {
-                                text: ">"
-                                font.pixelSize: 14; font.bold: true
-                                color: calendarVM.canGoNext ? "#008cff" : "#ccc"
-                                MouseArea {
-                                    anchors.fill: parent
-                                    anchors.margins: -4
-                                    onClicked: {
-                                        if (calendarVM.canGoNext) calendarVM.nextMonth()
-                                    }
-                                }
-                            }
-                        }
-
-                        // Day-of-week headers
-                        Row {
-                            anchors.horizontalCenter: parent.horizontalCenter
-                            spacing: 1
-                            Repeater {
-                                model: ["日", "一", "二", "三", "四", "五", "六"]
-                                delegate: Rectangle {
-                                    width: 20; height: 16
-                                    color: "transparent"
-                                    Text {
-                                        anchors.centerIn: parent
-                                        text: modelData
-                                        font.pixelSize: 9
-                                        color: "#aaa"
-                                    }
-                                }
-                            }
-                        }
-
-                        // Calendar grid
-                        GridView {
-                            id: grid
-                            Layout.fillWidth: true
-                            Layout.fillHeight: true
-                            cellWidth: 20; cellHeight: 20
-                            model: calendarModel
-                            interactive: false
-
-                            delegate: Rectangle {
-                                width: 19; height: 19
-                                radius: 2
-                                color: {
-                                    if (!isCurrentMonth) return "transparent"
-                                    if (isToday) return "#1a73e8"
-                                    if (isFuture) return "#f0f0f0"
-                                    return "#f5f5f5"
-                                }
-                                border.color: {
-                                    if (isSelected && isCurrentMonth && !isFuture) return "#008cff"
-                                    return "transparent"
-                                }
-                                border.width: isSelected && isCurrentMonth && !isFuture ? 1.5 : 0
-
-                                // Green dot indicator for dates with reports
-                                Rectangle {
-                                    width: 5; height: 5
-                                    radius: 2.5
-                                    color: "#4CAF50"
-                                    anchors.top: parent.top
-                                    anchors.left: parent.left
-                                    anchors.topMargin: 1
-                                    anchors.leftMargin: 1
-                                    visible: hasReport && isCurrentMonth
-                                }
-
-                                Text {
-                                    anchors.centerIn: parent
-                                    text: dayNumber
-                                    color: {
-                                        if (!isCurrentMonth) return "#ccc"
-                                        if (isToday) return "#ffffff"
-                                        if (isFuture) return "#bbb"
-                                        return "#333"
-                                    }
-                                    font.pixelSize: 10
-                                    font.bold: isToday
-                                }
-
-                                MouseArea {
-                                    anchors.fill: parent
-                                    onClicked: {
-                                        if (isCurrentMonth) {
-                                            timelineVM.selectDate(calendarVM.currentYear, calendarVM.currentMonth, dayNumber)
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-
-                // Row 2: Storage usage (progress bar style)
-                Rectangle {
-                    Layout.fillWidth: true
-                    height: 36
-                    color: "#f5f5f5"
-                    border.color: "#e0e0e0"
-                    border.width: 1
-                    radius: 4
-
-                    Column {
-                        anchors.centerIn: parent
-                        width: parent.width - 16
-                        spacing: 4
+                        anchors.margins: toolsPaper.padding
+                        spacing: root.compact ? 5 : 7
 
                         RowLayout {
-                            width: parent.width
-                            Text {
-                                text: "存储使用"
-                                font.pixelSize: 10
-                                color: "#666"
-                            }
-                            Text {
-                                Layout.fillWidth: true
-                                text: storageVM.totalSizeText
-                                font.pixelSize: 10
-                                color: "#999"
-                                horizontalAlignment: Text.AlignRight
-                            }
-                        }
-
-                        Rectangle {
-                            width: parent.width
-                            height: 6
-                            radius: 3
-                            color: "#e0e0e0"
-
-                            Rectangle {
-                                width: parent.width * storageVM.usageRatio
-                                height: parent.height
-                                radius: 3
-                                color: storageVM.usageRatio > 0.8 ? "#E74C3C" : "#2ECC71"
-                            }
-                        }
-                    }
-
-                    // 右键唤起存储管理弹窗（前置门槛：服务已停止 + 无覆盖中批次）
-                    MouseArea {
-                        anchors.fill: parent
-                        acceptedButtons: Qt.RightButton
-                        onClicked: {
-                            if (mouse.button === Qt.RightButton && !migrationVM.locked) {
-                                var reason = storageCleanupVM.requestOpen(connectionVM.started)
-                                if (reason !== "") {
-                                    toastVM.show(reason)
-                                } else {
-                                    storageManagePopup.open()
-                                }
-                            }
-                        }
-                    }
-                }
-
-                // Row 3: HTTP panel (QR + status)
-                Rectangle {
-                    Layout.fillWidth: true
-                    height: 100
-                    color: "#f5f5f5"
-                    border.color: "#e0e0e0"
-                    border.width: 1
-                    radius: 4
-
-                    RowLayout {
-                        anchors.fill: parent
-                        anchors.margins: 8
-                        spacing: 8
-
-                        // Left: QR code
-                        Rectangle {
-                            width: 84; height: 84
-                            color: "white"
-                            border.color: "#e0e0e0"
-                            border.width: 1
-
-                            Image {
-                                anchors.fill: parent
-                                anchors.margins: 2
-                                source: "image://qrcode/current?v=" + connectionVM.qrVersion
-                                cache: false
-                                fillMode: Image.PreserveAspectFit
-                                visible: connectionVM.started
-                            }
-
-                            Text {
-                                anchors.centerIn: parent
-                                text: "二维码"
-                                font.pixelSize: 12
-                                color: "#ccc"
-                                visible: !connectionVM.started
-                            }
-                        }
-
-                        // Right: Status + button
-                        ColumnLayout {
+                            id: header
                             Layout.fillWidth: true
                             spacing: 6
 
-                            // Sync status indicator（同步中 / 无任务）
-                            Text {
-                                Layout.alignment: Qt.AlignHCenter
-                                text: connectionVM.syncing ? "同步中" : "无任务"
-                                font.pixelSize: 10
-                                color: connectionVM.syncing ? "#F39C12" : "#999"
+                            Label {
+                                text: qsTr("手机同步")
+                                color: theme.ink
+                                font.family: theme.face
+                                font.pixelSize: 13
+                                font.weight: Font.DemiBold
                             }
 
-                            // Start / Stop button
-                            Rectangle {
+                            Label {
                                 Layout.fillWidth: true
-                                height: 26
-                                radius: 13
-                                color: connectionVM.started ? "#E74C3C" : "#1ba1e2"
+                                Layout.minimumWidth: 0
+                                elide: Text.ElideRight
+                                text: connectionVM.syncing ? qsTr("正在同步")
+                                    : connectionVM.started ? qsTr("等待手机扫码") : qsTr("未开启")
+                                color: connectionVM.syncing ? theme.warning : theme.muted
+                                font.family: theme.face
+                                font.pixelSize: 11
+                            }
 
-                                Text {
-                                    anchors.centerIn: parent
-                                    text: connectionVM.started ? "停止" : "启动"
-                                    color: "white"
-                                    font.pixelSize: 11; font.bold: true
+                            JournalButton {
+                                objectName: "phoneSyncToggle"
+                                text: connectionVM.started ? qsTr("停止") : qsTr("启动")
+                                compact: true
+                                onClicked: {
+                                    if (connectionVM.started) connectionVM.stopServer()
+                                    else connectionVM.startServer()
                                 }
+                            }
+                        }
 
-                                MouseArea {
-                                    anchors.fill: parent
-                                    onClicked: {
-                                        if (connectionVM.started)
-                                            connectionVM.stopServer()
-                                        else
-                                            connectionVM.startServer()
-                                    }
+                        Rectangle {
+                            id: qrWell
+                            objectName: "phoneSyncQrWell"
+                            Layout.fillWidth: true
+                            Layout.fillHeight: true
+                            Layout.minimumHeight: 24
+                            color: theme.tint
+                            radius: 8
+
+                            Image {
+                                id: qrImage
+                                objectName: "phoneSyncQrImage"
+                                anchors.centerIn: parent
+                                width: Math.floor(Math.max(0, Math.min(qrWell.width, qrWell.height) - 8))
+                                height: width
+                                visible: connectionVM.started
+                                function refreshSource() {
+                                    source = connectionVM.started && connectionVM.qrVersion > 0
+                                        ? "image://qrcode/current?v=" + connectionVM.qrVersion : ""
+                                }
+                                Component.onCompleted: refreshSource()
+                                Connections {
+                                    target: connectionVM
+                                    function onQrCodeUrlChanged() { qrImage.refreshSource() }
+                                }
+                                fillMode: Image.PreserveAspectFit
+                                cache: false
+                                smooth: false
+                                Accessible.name: qsTr("同步二维码")
+                            }
+
+                            Label {
+                                anchors.centerIn: parent
+                                width: Math.max(0, parent.width - 16)
+                                visible: !connectionVM.started
+                                text: qsTr("启动后，用手机扫描二维码")
+                                horizontalAlignment: Text.AlignHCenter
+                                wrapMode: Text.Wrap
+                                font.family: theme.face
+                                font.pixelSize: 11
+                                color: theme.muted
+                            }
+                        }
+
+                        RowLayout {
+                            id: storageRow
+                            Layout.fillWidth: true
+                            spacing: 7
+
+                            Label {
+                                Layout.fillWidth: true
+                                Layout.minimumWidth: 0
+                                text: qsTr("存储 %1").arg(storageVM.totalSizeText)
+                                elide: Text.ElideRight
+                                color: theme.muted
+                                font.family: theme.face
+                                font.pixelSize: 11
+                            }
+
+                            Rectangle {
+                                Layout.preferredWidth: root.compact ? 44 : 57
+                                Layout.preferredHeight: 4
+                                radius: 2
+                                color: theme.rule
+
+                                Rectangle {
+                                    width: parent.width * Math.max(0, Math.min(1, storageVM.usageRatio))
+                                    height: parent.height
+                                    radius: 2
+                                    color: storageVM.usageRatio > 0.8 ? theme.warning : theme.blue
                                 }
                             }
                         }
                     }
                 }
-                Button {
-                    Layout.fillWidth: true
-                    text: migrationVM.locked ? qsTr("数据迁移中") : qsTr("数据迁移")
-                    onClicked: root.openMigration()
-                }
             }
         }
 
-        // ==========================================
-        // Row 2: Record module (input + submit)
-        // ==========================================
         Rectangle {
             Layout.fillWidth: true
-            height: 44
-            color: "#ffffff"
-            border.color: "#e0e0e0"
-            border.width: 1
-            radius: 4
+            Layout.preferredHeight: root.compact ? 65 : 74
+            radius: 10
+            color: theme.paper
+            border.color: inputArea.editing ? theme.blue : theme.rule
 
             RowLayout {
                 anchors.fill: parent
-                anchors.margins: 4
-                spacing: 6
+                anchors.margins: 8
+                spacing: 10
 
-                ScrollableTextArea {
-                    id: inputArea
+                ColumnLayout {
                     Layout.fillWidth: true
                     Layout.fillHeight: true
-                    showVerticalScrollBar: false
-                    placeholderText: "输入今天做了什么..."
-                }
+                    spacing: 0
 
-                // Submit button
-                Rectangle {
-                    width: 60; height: 34
-                    radius: 17
-                    color: migrationVM.locked ? "#a4b5c4" : "#008cff"
-
-                    Text {
-                        anchors.centerIn: parent
-                        text: "提交"
-                        color: "white"
-                        font.pixelSize: 12; font.bold: true
+                    Label {
+                        Layout.leftMargin: 7
+                        text: qsTr("随手记录")
+                        color: theme.blue
+                        font.family: theme.face
+                        font.pixelSize: 11
+                        font.weight: Font.DemiBold
                     }
 
-                    MouseArea {
-                        anchors.fill: parent
-                        onClicked: {
-                            if (!migrationVM.locked && inputArea.text.trim() !== "") {
-                                floatingInputVM.inputText = inputArea.text
-                                floatingInputVM.submitRecord()
-                                if (floatingInputVM.inputText === "")
-                                    inputArea.text = ""
-                            }
-                        }
+                    ScrollableTextArea {
+                        id: inputArea
+                        Layout.fillWidth: true
+                        Layout.fillHeight: true
+                        showVerticalScrollBar: false
+                        placeholderText: root.migrationLocked ? qsTr("迁移期间暂不能保存") : qsTr("刚刚做了什么？")
+                    }
+                }
+                JournalButton {
+                    highlighted: true
+                    text: qsTr("记一笔")
+                    enabled: !root.migrationLocked && inputArea.text.trim() !== ""
+                    onClicked: {
+                        floatingInputVM.inputText = inputArea.text
+                        floatingInputVM.submitRecord()
+                        if (floatingInputVM.inputText === "") inputArea.text = ""
                     }
                 }
             }
         }
     }
 
-    // 存储管理弹窗（右键存储区域唤起；模态，点击遮罩销毁）
-    MigrationView {
-        id: migrationPopup
-        controller: migrationVM
+    SettingsView {
+        id: settingsPopup
+        migrationController: migrationVM
+        onMigrationRequested: root.openSettingsChild("migration")
+        onStorageRequested: root.openSettingsChild("storage")
+    }
+    Connections {
+        target: migrationVM || null
+        function onDataRootChanged() { Qt.callLater(root.openMigration) }
     }
 
-    StorageManagePopup {
-        id: storageManagePopup
-    }
-
-    // ==========================================
-    // Toast 提示（恢复失败等，1 秒后自动消失，无交互元素）
-    // ==========================================
     Rectangle {
         id: toast
         anchors.horizontalCenter: parent.horizontalCenter
         anchors.top: parent.top
         anchors.topMargin: 12
         visible: toastVM.message !== ""
-        color: "#80000000"
-        radius: 6
-        width: toastText.implicitWidth + 32
-        height: toastText.implicitHeight + 16
-
+        color: theme.ink
+        radius: 8
+        width: Math.min(root.width - 36, toastText.implicitWidth + 32)
+        height: toastText.contentHeight + 16
+        z: 100
         Text {
             id: toastText
             anchors.centerIn: parent
+            width: parent.width - 24
             text: toastVM.message
-            color: "white"
+            textFormat: Text.PlainText
+            horizontalAlignment: Text.AlignHCenter
+            wrapMode: Text.Wrap
+            color: theme.paper
+            font.family: theme.face
             font.pixelSize: 12
         }
     }

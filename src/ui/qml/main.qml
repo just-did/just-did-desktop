@@ -4,111 +4,121 @@ import QtQuick.Controls
 ApplicationWindow {
     id: appWindow
     visible: false
-    width: 560
-    height: 460
+    width: 680
+    height: 640
+    minimumWidth: 560
+    minimumHeight: 520
     title: "Just Did"
     flags: Qt.FramelessWindowHint | Qt.Window
-    color: "#ffffff"
+    color: theme.canvas
 
     property var floatingWin: null
 
     function openMigration() { mainContent.openMigration() }
+    function openSettings() { mainContent.openSettings() }
 
-    // Create floating window independently
+    JournalPalette { id: theme }
+
     Component.onCompleted: {
-        var comp = Qt.createComponent("FloatingWindow.qml")
-        if (comp.status === Component.Ready) {
-            floatingWin = comp.createObject(null, {"mainWindow": appWindow})
+        const component = Qt.createComponent("FloatingWindow.qml")
+        if (component.status === Component.Ready)
+            floatingWin = component.createObject(null, { "mainWindow": appWindow })
+    }
+
+    Rectangle {
+        id: titleBar
+        anchors.top: parent.top
+        anchors.left: parent.left
+        anchors.right: parent.right
+        height: 39
+        color: theme.paper
+
+        Rectangle {
+            anchors.bottom: parent.bottom
+            width: parent.width
+            height: 1
+            color: theme.rule
+        }
+
+        MouseArea {
+            anchors.fill: parent
+            property point lastPos: Qt.point(0, 0)
+            onPressed: mouse => lastPos = Qt.point(mouse.x, mouse.y)
+            onPositionChanged: mouse => {
+                if (!pressed) return
+                appWindow.x += mouse.x - lastPos.x
+                appWindow.y += mouse.y - lastPos.y
+            }
+        }
+
+        Row {
+            anchors.left: parent.left
+            anchors.leftMargin: 13
+            anchors.verticalCenter: parent.verticalCenter
+            spacing: 8
+
+            Rectangle {
+                width: 21; height: 21; radius: 5
+                color: theme.blue
+                anchors.verticalCenter: parent.verticalCenter
+                Rectangle { x: 6; y: 6; width: 9; height: 1; color: theme.paper }
+                Rectangle { x: 6; y: 10; width: 9; height: 1; color: theme.paper }
+                Rectangle { x: 6; y: 14; width: 5; height: 1; color: theme.paper }
+            }
+
+            Label {
+                anchors.verticalCenter: parent.verticalCenter
+                text: qsTr("刚刚做了什么")
+                color: theme.ink
+                font.family: theme.face
+                font.pixelSize: 14
+                font.weight: Font.DemiBold
+            }
+        }
+
+        Row {
+            anchors.right: parent.right
+            anchors.rightMargin: 7
+            anchors.verticalCenter: parent.verticalCenter
+            spacing: 3
+
+            JournalButton {
+                objectName: "openSettingsButton"
+                text: qsTr("数据管理")
+                compact: true
+                Accessible.name: qsTr("打开数据管理")
+                onClicked: appWindow.openSettings()
+            }
+            JournalButton {
+                text: "−"
+                quiet: true
+                compact: true
+                Accessible.name: qsTr("切换到悬浮窗")
+                ToolTip.visible: hovered
+                ToolTip.text: Accessible.name
+                enabled: appWindow.floatingWin !== null
+                onClicked: {
+                    appWindow.visible = false
+                    appWindow.floatingWin.visible = true
+                }
+            }
+            JournalButton {
+                text: "×"
+                quiet: true
+                compact: true
+                Accessible.name: qsTr("退出应用")
+                ToolTip.visible: hovered
+                ToolTip.text: Accessible.name
+                onClicked: Qt.quit()
+            }
         }
     }
 
-    // Title bar + content
-    Column {
-        anchors.fill: parent
-
-        // Title bar
-        Rectangle {
-            width: parent.width
-            height: 32
-            color: "#4A90D9"
-
-            // Drag to move
-            MouseArea {
-                anchors.fill: parent
-                property point lastPos: Qt.point(0, 0)
-                onPressed: lastPos = Qt.point(mouse.x, mouse.y)
-                onPositionChanged: {
-                    appWindow.x += mouse.x - lastPos.x
-                    appWindow.y += mouse.y - lastPos.y
-                }
-            }
-
-            Row {
-                anchors.left: parent.left
-                anchors.leftMargin: 12
-                anchors.verticalCenter: parent.verticalCenter
-                Text {
-                    text: "Just Did"
-                    color: "white"
-                    font.pixelSize: 13
-                    font.bold: true
-                    anchors.verticalCenter: parent.verticalCenter
-                }
-            }
-
-            Row {
-                anchors.right: parent.right
-                anchors.verticalCenter: parent.verticalCenter
-                anchors.rightMargin: 4
-                spacing: 2
-
-                // Minimize → show floating window
-                Rectangle {
-                    width: 28; height: 22; radius: 3
-                    color: minimizeBtn.containsMouse ? "#3A7BC8" : "transparent"
-                    Text {
-                        anchors.centerIn: parent
-                        text: "—"
-                        color: "white"
-                        font.pixelSize: 14
-                        font.bold: true
-                    }
-                    MouseArea {
-                        id: minimizeBtn
-                        anchors.fill: parent
-                        hoverEnabled: true
-                        onClicked: {
-                            appWindow.visible = false
-                            appWindow.floatingWin.visible = true
-                        }
-                    }
-                }
-
-                // Close → quit
-                Rectangle {
-                    width: 28; height: 22; radius: 3
-                    color: closeBtn.containsMouse ? "#C0392B" : "transparent"
-                    Text {
-                        anchors.centerIn: parent
-                        text: "✕"
-                        color: "white"
-                        font.pixelSize: 14
-                    }
-                    MouseArea {
-                        id: closeBtn
-                        anchors.fill: parent
-                        hoverEnabled: true
-                        onClicked: Qt.quit()
-                    }
-                }
-            }
-        }
-
-        // Main content
-        MainWindow {
-            id: mainContent
-            width: parent.width
-            height: parent.height - 32
-        }
+    MainWindow {
+        id: mainContent
+        anchors.top: titleBar.bottom
+        anchors.bottom: parent.bottom
+        anchors.left: parent.left
+        anchors.right: parent.right
     }
 }

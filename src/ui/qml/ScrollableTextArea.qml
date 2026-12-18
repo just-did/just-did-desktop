@@ -1,9 +1,13 @@
 import QtQuick
 import QtQuick.Controls
+import QtQuick.Controls.Basic as Basic
 
 ScrollView {
     id: scrollView
 
+    JournalPalette { id: theme }
+
+    readonly property bool editing: editor.activeFocus
     property alias text: editor.text
     property alias cursorPosition: editor.cursorPosition
     property string placeholderText: ""
@@ -14,6 +18,11 @@ ScrollView {
     property var viewport: contentItem
     signal submitRequested()
 
+    // Keep the control's preferred height independent of its viewport; otherwise
+    // the ScrollView measures the editor while the editor measures the ScrollView.
+    implicitHeight: 34
+    contentWidth: availableWidth
+    contentHeight: Math.max(availableHeight, editor.implicitHeight)
     clip: true
     ScrollBar.horizontal.policy: ScrollBar.AlwaysOff
     ScrollBar.vertical.policy: showVerticalScrollBar ? ScrollBar.AsNeeded : ScrollBar.AlwaysOff
@@ -38,12 +47,21 @@ ScrollView {
                         bottom - scrollView.availableHeight)
     }
 
-    TextArea {
+    Basic.TextArea {
         id: editor
         focus: scrollView.autoFocus
         width: scrollView.availableWidth
-        implicitHeight: Math.max(scrollView.availableHeight, contentHeight)
-        font.pixelSize: 12
+        height: scrollView.contentHeight
+        font.family: theme.face
+        font.pixelSize: 13
+        color: theme.ink
+        placeholderTextColor: theme.muted
+        selectionColor: theme.blue
+        selectedTextColor: theme.paper
+        leftPadding: 8
+        rightPadding: 6
+        topPadding: 5
+        bottomPadding: 5
         placeholderText: scrollView.placeholderText
         wrapMode: TextArea.Wrap
         selectByMouse: true

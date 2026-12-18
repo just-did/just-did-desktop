@@ -1,0 +1,225 @@
+import QtQuick
+import QtQuick.Controls
+import QtQuick.Controls.Basic as Basic
+import QtQuick.Layouts
+
+Basic.Popup {
+    id: root
+    objectName: "settingsPopup"
+
+    property var migrationController
+    readonly property bool migrationLocked: !!migrationController && migrationController.locked
+    property string notice: ""
+    property string preferredAction: "migration"
+    property string activePage: "overview"
+    signal migrationRequested()
+    signal storageRequested()
+
+    modal: true
+    focus: true
+    closePolicy: Popup.NoAutoClose
+    anchors.centerIn: Overlay.overlay
+    width: Overlay.overlay ? Math.min(440, Overlay.overlay.width - 24) : 440
+    height: Overlay.overlay ? Math.min(388, Overlay.overlay.height - 24) : 388
+    padding: 16
+
+    function focusPage() {
+        if (activePage !== "overview")
+            backButton.forceActiveFocus(Qt.OtherFocusReason)
+        else if (preferredAction === "storage" && storageButton.enabled)
+            storageButton.forceActiveFocus(Qt.OtherFocusReason)
+        else
+            migrationButton.forceActiveFocus(Qt.OtherFocusReason)
+    }
+
+    function showPage(page) {
+        if (page === activePage) return
+        if (activePage === "migration") migrationPage.resetPage()
+        if (activePage === "storage") storagePage.resetPage()
+        notice = ""
+        activePage = page
+        if (opened) Qt.callLater(root.focusPage)
+    }
+
+    onOpened: focusPage()
+    onClosed: showPage("overview")
+    JournalPalette { id: theme }
+    Overlay.modal: Rectangle { color: theme.scrim }
+    background: Rectangle {
+        color: theme.paper
+        radius: 12
+        border.color: theme.rule
+    }
+
+    contentItem: ColumnLayout {
+        Keys.onEscapePressed: event => {
+            if (root.activePage === "overview") root.close()
+            else root.showPage("overview")
+            event.accepted = true
+        }
+        spacing: 9
+
+        RowLayout {
+            Layout.fillWidth: true
+            JournalButton {
+                id: backButton
+                objectName: "dataManagementBackButton"
+                visible: root.activePage !== "overview"
+                quiet: true
+                compact: true
+                text: qsTr("← 返回")
+                Accessible.name: qsTr("返回数据管理")
+                onClicked: root.showPage("overview")
+            }
+            Label {
+                Layout.fillWidth: true
+                text: root.activePage === "migration" ? qsTr("数据迁移")
+                    : root.activePage === "storage" ? qsTr("存储管理") : qsTr("数据管理")
+                color: theme.ink
+                font.family: theme.face
+                font.pixelSize: 19
+                font.weight: Font.DemiBold
+            }
+            JournalButton {
+                quiet: true
+                compact: true
+                text: qsTr("关闭")
+                Accessible.name: qsTr("关闭数据管理")
+                onClicked: root.close()
+            }
+        }
+
+        Rectangle { Layout.fillWidth: true; Layout.preferredHeight: 1; color: theme.rule }
+
+        StackLayout {
+            Layout.fillWidth: true
+            Layout.fillHeight: true
+            currentIndex: root.activePage === "migration" ? 1 : root.activePage === "storage" ? 2 : 0
+
+            ColumnLayout {
+                spacing: 10
+
+                Label {
+                    Layout.fillWidth: true
+                    wrapMode: Text.Wrap
+                    text: qsTr("迁移日记到新电脑，或整理这台电脑上的日记。")
+                    color: theme.muted
+                    font.family: theme.face
+                    font.pixelSize: 13
+                }
+                Rectangle {
+                    Layout.fillWidth: true
+                    implicitHeight: migrationRow.implicitHeight + 18
+                    radius: 8
+                    color: theme.tint
+                    border.color: theme.rule
+
+                    RowLayout {
+                        id: migrationRow
+                        anchors.fill: parent
+                        anchors.margins: 9
+                        spacing: 10
+
+                        ColumnLayout {
+                            Layout.fillWidth: true
+                            spacing: 3
+                            Label {
+                                Layout.fillWidth: true
+                                text: qsTr("数据迁移")
+                                color: theme.ink
+                                font.family: theme.face
+                                font.pixelSize: 14
+                                font.weight: Font.DemiBold
+                            }
+                            Label {
+                                Layout.fillWidth: true
+                                wrapMode: Text.Wrap
+                                text: root.migrationLocked ? qsTr("迁移任务进行中，可返回继续。")
+                                    : qsTr("通过手机在两台电脑之间迁移日记。")
+                                color: root.migrationLocked ? theme.warning : theme.muted
+                                font.family: theme.face
+                                font.pixelSize: 12
+                            }
+                        }
+
+                        JournalButton {
+                            id: migrationButton
+                            objectName: "settingsMigrationButton"
+                            text: root.migrationLocked ? qsTr("继续") : qsTr("打开")
+                            Accessible.name: root.migrationLocked ? qsTr("继续数据迁移") : qsTr("打开数据迁移")
+                            onClicked: root.migrationRequested()
+                        }
+                    }
+                }
+
+                Rectangle {
+                    Layout.fillWidth: true
+                    implicitHeight: storageRow.implicitHeight + 18
+                    radius: 8
+                    color: theme.tint
+                    border.color: theme.rule
+
+                    RowLayout {
+                        id: storageRow
+                        anchors.fill: parent
+                        anchors.margins: 9
+                        spacing: 10
+
+                        ColumnLayout {
+                            Layout.fillWidth: true
+                            spacing: 3
+                            Label {
+                                Layout.fillWidth: true
+                                text: qsTr("存储管理")
+                                color: theme.ink
+                                font.family: theme.face
+                                font.pixelSize: 14
+                                font.weight: Font.DemiBold
+                            }
+                            Label {
+                                Layout.fillWidth: true
+                                wrapMode: Text.Wrap
+                                text: root.migrationLocked ? qsTr("迁移期间暂不可清理。") : qsTr("按日期查看并清理本机日记。")
+                                color: theme.muted
+                                font.family: theme.face
+                                font.pixelSize: 12
+                            }
+                        }
+
+                        JournalButton {
+                            id: storageButton
+                            objectName: "settingsStorageButton"
+                            enabled: !root.migrationLocked
+                            text: qsTr("打开")
+                            Accessible.name: qsTr("打开存储管理")
+                            onClicked: root.storageRequested()
+                        }
+                    }
+                }
+
+                Label {
+                    objectName: "settingsNotice"
+                    Layout.fillWidth: true
+                    visible: root.notice !== ""
+                    text: root.notice
+                    textFormat: Text.PlainText
+                    wrapMode: Text.Wrap
+                    color: theme.warning
+                    font.family: theme.face
+                    font.pixelSize: 12
+                }
+                Item { Layout.fillHeight: true }
+            }
+
+            MigrationView {
+                id: migrationPage
+                controller: root.migrationController
+            }
+
+            StorageManagePopup {
+                id: storagePage
+                onFinished: root.showPage("overview")
+            }
+        }
+    }
+}

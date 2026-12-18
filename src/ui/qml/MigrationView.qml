@@ -1,18 +1,23 @@
 import QtQuick
 import QtQuick.Controls
+import QtQuick.Controls.Basic as Basic
 import QtQuick.Layouts
 
-Popup {
+Item {
     id: root
     required property var controller
     property bool askingCancel: false
-    readonly property string phase: controller.state
+    readonly property bool migrationLocked: !!controller && controller.locked
+    readonly property bool activationFailed: !!controller && controller.activationFailed
+    readonly property string statusMessage: controller ? controller.message : ""
+    readonly property var previewData: controller ? controller.preview : ({})
+    readonly property string phase: controller ? controller.state : ""
     readonly property bool busy: phase === "EXPORTING" || phase === "VERIFYING"
     readonly property bool committing: phase === "COMMITTING"
-    readonly property bool hasQr: controller.qrImage !== ""
+    readonly property bool hasQr: !!controller && controller.qrImage !== ""
     readonly property bool awaitingPhone: phase === "WAITING_PHONE"
         || phase === "RECEIVING" || phase === "PREVIEW_READY" || phase === "EXPORT_DELIVERED"
-        || phase === "COMPLETED" || (phase === "FAILED" && controller.locked)
+        || phase === "COMPLETED" || (phase === "FAILED" && migrationLocked)
 
     function statusTitle() {
         switch (phase) {
@@ -29,204 +34,183 @@ Popup {
         }
     }
 
-    anchors.centerIn: parent
-    width: Math.min(444, parent.width - 24)
-    height: Math.min(386, parent.height - 24)
-    padding: 16
-    modal: true
-    focus: true
-    closePolicy: Popup.CloseOnEscape
-    onClosed: askingCancel = false
+    objectName: "migrationPopup"
+    function resetPage() { askingCancel = false }
 
-    background: Rectangle {
-        color: "#ffffff"
-        border.color: "#d8e2ee"
-        radius: 10
-    }
+    JournalPalette { id: theme }
 
-    contentItem: ColumnLayout {
-        spacing: 11
-        RowLayout {
-            Layout.fillWidth: true
+    ScrollView {
+        id: scroll
+        anchors.fill: parent
+        contentWidth: availableWidth
+        clip: true
+        ScrollBar.horizontal.policy: ScrollBar.AlwaysOff
+
+        ColumnLayout {
+            width: scroll.availableWidth
+            spacing: 10
+
             Label {
-                Layout.fillWidth: true
-                text: qsTr("数据迁移")
-                color: "#16283b"
-                font.pixelSize: 18
-                font.bold: true
-            }
-            ToolButton {
-                text: qsTr("关闭")
-                Accessible.name: qsTr("关闭迁移窗口，不取消任务")
-                onClicked: root.close()
-            }
-        }
 
-        ScrollView {
-            id: scroll
-            Layout.fillWidth: true
-            Layout.fillHeight: true
-            contentWidth: availableWidth
-            clip: true
-            ScrollBar.horizontal.policy: ScrollBar.AlwaysOff
+                font.family: theme.face
+                Layout.fillWidth: true
+                wrapMode: Text.Wrap
+                font.bold: true
+                color: theme.ink
+                text: root.statusTitle()
+            }
+            Label {
+                font.family: theme.face
+                Layout.fillWidth: true
+                wrapMode: Text.Wrap
+                textFormat: Text.PlainText
+                visible: root.statusMessage !== ""
+                text: root.statusMessage
+                color: root.phase === "FAILED" ? theme.danger : theme.muted
+            }
+            Label {
+                font.family: theme.face
+                Layout.fillWidth: true
+                wrapMode: Text.Wrap
+                visible: root.migrationLocked
+                color: theme.warning
+                text: qsTr("迁移期间可查看日记，不能记事、清理或提交同步。关闭窗口不会取消任务。")
+            }
+
+            RowLayout {
+                Layout.fillWidth: true
+                visible: !root.migrationLocked && !root.busy && !root.committing
+                JournalButton {
+                    Layout.fillWidth: true
+                    text: qsTr("导出到手机")
+                    onClicked: root.controller.startExport()
+                }
+                JournalButton {
+                    Layout.fillWidth: true
+                    text: qsTr("从手机接收")
+                    onClicked: root.controller.startImport()
+                }
+            }
+
+            ProgressBar {
+                Layout.fillWidth: true
+                indeterminate: visible
+                visible: root.busy || (root.committing && !root.activationFailed)
+            }
+
+            RowLayout {
+                Layout.fillWidth: true
+                visible: root.hasQr
+                spacing: 12
+
+                Rectangle {
+                    Layout.preferredWidth: 157
+                    Layout.preferredHeight: 157
+                    color: theme.paper
+                    border.color: theme.rule
+                    radius: 4
+                    Image {
+                        anchors.fill: parent
+                        anchors.margins: 6
+                        source: root.hasQr ? root.controller.qrImage : ""
+                        fillMode: Image.PreserveAspectFit
+                        smooth: false
+                        cache: false
+                        Accessible.name: qsTr("数据迁移二维码")
+                    }
+                }
+                Label {
+                    font.family: theme.face
+                    Layout.fillWidth: true
+                    wrapMode: Text.Wrap
+                    text: qsTr("用手机的「迁移中转」扫码。换网络或断线后可重新扫码继续。")
+                    color: theme.muted
+                }
+            }
 
             ColumnLayout {
-                width: scroll.availableWidth
-                spacing: 10
-
+                Layout.fillWidth: true
+                visible: root.phase === "PREVIEW_READY" || root.phase === "COMPLETED"
+                spacing: 6
                 Label {
+                    font.family: theme.face
                     Layout.fillWidth: true
                     wrapMode: Text.Wrap
-                    font.bold: true
-                    color: "#203852"
-                    text: root.statusTitle()
+                    text: qsTr("原有 %1 条，新增 %2 条，合并后共 %3 条")
+                        .arg(root.previewData.existing ?? 0)
+                        .arg(root.previewData.added ?? 0)
+                        .arg(root.previewData.total ?? 0)
+                    color: theme.ink
                 }
                 Label {
+                    font.family: theme.face
                     Layout.fillWidth: true
                     wrapMode: Text.Wrap
-                    textFormat: Text.PlainText
-                    visible: root.controller.message !== ""
-                    text: root.controller.message
-                    color: root.phase === "FAILED" ? "#a03530" : "#516479"
+                    visible: root.phase === "PREVIEW_READY"
+                    text: qsTr("涉及 %1 天。确认前不会改动正在使用的数据。")
+                        .arg(root.previewData.affectedDays ?? 0)
+                    color: theme.muted
                 }
                 Label {
+                    font.family: theme.face
                     Layout.fillWidth: true
                     wrapMode: Text.Wrap
-                    visible: root.controller.locked
-                    color: "#815712"
-                    text: qsTr("迁移期间可查看日记，不能记事、清理或提交同步。关闭窗口不会取消任务。")
+                    visible: root.phase === "PREVIEW_READY"
+                        && (root.previewData.overlappingBatches ?? 0) > 0
+                    text: qsTr("检测到 %1 个重叠同步批次。不会据此删除日记。")
+                        .arg(root.previewData.overlappingBatches ?? 0)
+                    color: theme.warning
                 }
+            }
 
+            RowLayout {
+                Layout.fillWidth: true
+                visible: root.awaitingPhone || root.migrationLocked
+                JournalButton {
+                    visible: root.awaitingPhone
+                    text: root.phase === "COMPLETED" ? qsTr("显示回执二维码") : qsTr("重新显示二维码")
+                    onClicked: root.controller.renewPairing()
+                }
+                Item { Layout.fillWidth: true }
+                JournalButton {
+                    visible: root.migrationLocked && !root.busy && !root.committing
+                    text: qsTr("取消迁移")
+                    onClicked: root.askingCancel = true
+                }
+                JournalButton {
+                    visible: root.phase === "PREVIEW_READY" || root.activationFailed
+                    enabled: !root.askingCancel
+                    highlighted: true
+                    text: root.activationFailed ? qsTr("重试启用") : qsTr("合并并启用")
+                    onClicked: root.controller.confirmImport()
+                }
+            }
+
+            ColumnLayout {
+                Layout.fillWidth: true
+                visible: root.askingCancel && root.migrationLocked
+                    && !root.busy && !root.committing
+                Label {
+                    font.family: theme.face
+                    Layout.fillWidth: true
+                    wrapMode: Text.Wrap
+                    text: qsTr("取消本次迁移？原有日记会保留。")
+                    color: theme.warning
+                }
                 RowLayout {
-                    Layout.fillWidth: true
-                    visible: !root.controller.locked && !root.busy && !root.committing
-                    Button {
-                        Layout.fillWidth: true
-                        text: qsTr("导出到手机")
-                        onClicked: root.controller.startExport()
+                    JournalButton {
+                        text: qsTr("继续迁移")
+                        onClicked: root.askingCancel = false
                     }
-                    Button {
-                        Layout.fillWidth: true
-                        text: qsTr("从手机接收")
-                        onClicked: root.controller.startImport()
-                    }
-                }
-
-                ProgressBar {
-                    Layout.fillWidth: true
-                    indeterminate: visible
-                    visible: root.busy || (root.committing && !root.controller.activationFailed)
-                }
-
-                RowLayout {
-                    Layout.fillWidth: true
-                    visible: root.hasQr
-                    spacing: 12
-
-                    Rectangle {
-                        Layout.preferredWidth: 146
-                        Layout.preferredHeight: 146
-                        color: "#ffffff"
-                        border.color: "#d8e2ee"
-                        radius: 4
-                        Image {
-                            anchors.fill: parent
-                            anchors.margins: 6
-                            source: root.hasQr ? root.controller.qrImage : ""
-                            fillMode: Image.PreserveAspectFit
-                            smooth: false
-                            cache: false
-                            Accessible.name: qsTr("数据迁移二维码")
-                        }
-                    }
-                    Label {
-                        Layout.fillWidth: true
-                        wrapMode: Text.Wrap
-                        text: qsTr("用手机的「迁移中转」扫码。换网络或断线后可重新扫码继续。")
-                        color: "#516479"
-                    }
-                }
-
-                ColumnLayout {
-                    Layout.fillWidth: true
-                    visible: root.phase === "PREVIEW_READY" || root.phase === "COMPLETED"
-                    spacing: 6
-                    Label {
-                        Layout.fillWidth: true
-                        wrapMode: Text.Wrap
-                        text: qsTr("原有 %1 条，新增 %2 条，合并后共 %3 条")
-                            .arg(root.controller.preview.existing ?? 0)
-                            .arg(root.controller.preview.added ?? 0)
-                            .arg(root.controller.preview.total ?? 0)
-                        color: "#203852"
-                    }
-                    Label {
-                        Layout.fillWidth: true
-                        wrapMode: Text.Wrap
-                        visible: root.phase === "PREVIEW_READY"
-                        text: qsTr("涉及 %1 天。确认前不会改动正在使用的数据。")
-                            .arg(root.controller.preview.affectedDays ?? 0)
-                        color: "#516479"
-                    }
-                    Label {
-                        Layout.fillWidth: true
-                        wrapMode: Text.Wrap
-                        visible: root.phase === "PREVIEW_READY"
-                            && (root.controller.preview.overlappingBatches ?? 0) > 0
-                        text: qsTr("检测到 %1 个重叠同步批次。不会据此删除日记。")
-                            .arg(root.controller.preview.overlappingBatches ?? 0)
-                        color: "#815712"
-                    }
-                }
-
-                RowLayout {
-                    Layout.fillWidth: true
-                    visible: root.awaitingPhone || root.controller.locked
-                    Button {
-                        visible: root.awaitingPhone
-                        text: root.phase === "COMPLETED" ? qsTr("显示回执二维码") : qsTr("重新显示二维码")
-                        onClicked: root.controller.renewPairing()
-                    }
-                    Item { Layout.fillWidth: true }
-                    Button {
-                        visible: root.controller.locked && !root.busy && !root.committing
-                        text: qsTr("取消迁移")
-                        onClicked: root.askingCancel = true
-                    }
-                    Button {
-                        visible: root.phase === "PREVIEW_READY" || root.controller.activationFailed
-                        enabled: !root.askingCancel
-                        highlighted: true
-                        text: root.controller.activationFailed ? qsTr("重试启用") : qsTr("合并并启用")
-                        onClicked: root.controller.confirmImport()
-                    }
-                }
-
-                ColumnLayout {
-                    Layout.fillWidth: true
-                    visible: root.askingCancel && root.controller.locked
-                        && !root.busy && !root.committing
-                    Label {
-                        Layout.fillWidth: true
-                        wrapMode: Text.Wrap
-                        text: qsTr("取消本次迁移？原有日记会保留。")
-                        color: "#815712"
-                    }
-                    RowLayout {
-                        Button {
-                            text: qsTr("继续迁移")
-                            onClicked: root.askingCancel = false
-                        }
-                        Button {
-                            text: qsTr("确认取消")
-                            onClicked: {
-                                root.askingCancel = false
-                                root.controller.cancel()
-                            }
+                    JournalButton {
+                        text: qsTr("确认取消")
+                        onClicked: {
+                            root.askingCancel = false
+                            root.controller.cancel()
                         }
                     }
                 }
             }
         }
-    }
+        }
 }

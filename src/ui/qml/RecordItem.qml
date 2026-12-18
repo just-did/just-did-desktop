@@ -1,45 +1,55 @@
 import QtQuick
 
-Rectangle {
+Item {
     id: root
     property string timeText: ""
     property string contentText: ""
-    height: column.implicitHeight + 12
-    color: "transparent"
+    implicitHeight: body.implicitHeight + 21
 
-    Column {
-        id: column
-        anchors.left: parent.left
-        anchors.leftMargin: 12
-        anchors.verticalCenter: parent.verticalCenter
-        anchors.right: parent.right
-        anchors.rightMargin: 12
-        spacing: 2
+    JournalPalette { id: theme }
 
-        Text {
-            text: root.timeText
-            font.pixelSize: 11
-            font.bold: true
-            color: "#888"
-        }
-
-        Text {
-            text: root.contentText
-            textFormat: Text.PlainText
-            font.pixelSize: 13
-            color: "#333"
-            wrapMode: Text.Wrap
-            width: column.width
-        }
+    Rectangle {
+        x: 56
+        anchors.top: parent.top
+        anchors.bottom: parent.bottom
+        anchors.bottomMargin: -2
+        width: 1
+        color: theme.rule
     }
 
     Rectangle {
-        anchors.bottom: parent.bottom
+        x: 54; y: 14
+        width: 5; height: 5
+        radius: 2.5
+        color: theme.blue
+    }
+
+    Text {
+        x: 0; y: 9
+        width: 47
+        horizontalAlignment: Text.AlignRight
+        text: root.timeText
+        textFormat: Text.PlainText
+        font.family: theme.face
+        font.pixelSize: 11
+        font.weight: Font.DemiBold
+        color: theme.muted
+    }
+
+    Text {
+        id: body
         anchors.left: parent.left
-        anchors.leftMargin: 12
+        anchors.leftMargin: 69
         anchors.right: parent.right
-        anchors.rightMargin: 12
-        height: 1
-        color: "#f0f0f0"
+        anchors.rightMargin: 6
+        y: 8
+        text: root.contentText
+        textFormat: Text.PlainText
+        font.family: theme.face
+        font.pixelSize: 14
+        lineHeightMode: Text.ProportionalHeight
+        lineHeight: 1.24
+        color: theme.ink
+        wrapMode: Text.Wrap
     }
 }
