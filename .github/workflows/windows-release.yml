@@ -203,7 +203,7 @@ jobs:
             echo "Release $tag already exists; refusing to replace it." >&2
             exit 1
           fi
-          remote=$(gh api "$api/commits/tags/$tag" --jq '.sha')
+          remote=$(gh api "$api/commits/refs/tags/$tag" --jq '.sha')
           [[ "$remote" == "$BUILT_COMMIT" ]] || { echo "Tag changed during build" >&2; exit 1; }
           notes=$(mktemp)
           trap 'rm -f "$notes"' EXIT
