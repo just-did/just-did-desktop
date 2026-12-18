@@ -36,7 +36,7 @@ Item {
         color: theme.muted
     }
 
-    Text {
+    TextEdit {
         id: body
         anchors.left: parent.left
         anchors.leftMargin: 69
@@ -44,12 +44,14 @@ Item {
         anchors.rightMargin: 6
         y: 8
         text: root.contentText
-        textFormat: Text.PlainText
+        textFormat: TextEdit.PlainText
         font.family: theme.face
         font.pixelSize: 14
-        lineHeightMode: Text.ProportionalHeight
-        lineHeight: 1.24
         color: theme.ink
-        wrapMode: Text.Wrap
+        wrapMode: TextEdit.Wrap
+        readOnly: true
+        selectByMouse: true
+        selectionColor: theme.blue
+        selectedTextColor: theme.paper
     }
 }

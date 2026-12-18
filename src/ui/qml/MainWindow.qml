@@ -105,24 +105,41 @@ Rectangle {
                     }
 
                     Item {
+                        id: reportViewport
                         Layout.fillWidth: true
                         Layout.fillHeight: true
 
                         ListView {
                             id: listView
                             anchors.fill: parent
+                            // Reserve the gutter even before overflow so wrapping stays stable.
+                            anchors.rightMargin: reportScrollBar.width + 4
                             model: recordListModel
                             clip: true
                             spacing: 2
 
-                            ScrollBar.vertical: ScrollBar {
+                            ScrollBar.vertical: Basic.ScrollBar {
+                                id: reportScrollBar
+                                parent: reportViewport
+                                anchors.top: parent.top
+                                anchors.bottom: parent.bottom
+                                anchors.right: parent.right
+                                width: 8
+                                leftPadding: 2
+                                rightPadding: 2
                                 policy: ScrollBar.AsNeeded
+                                visible: listView.contentHeight > listView.height
+
+                                contentItem: Rectangle {
+                                    radius: width / 2
+                                    color: reportScrollBar.pressed ? theme.blue : theme.faint
+                                }
                             }
 
                             delegate: RecordItem {
                                 required property string time
                                 required property string content
-                                width: ListView.view.width - 8
+                                width: ListView.view.width
                                 timeText: time
                                 contentText: content
                             }
