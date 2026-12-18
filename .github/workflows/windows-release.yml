@@ -185,7 +185,7 @@ jobs:
           digest-mismatch: error
           path: assets
 
-      - name: Check remote tag and create a new release without overwriting assets
+      - name: Check remote tag and create a verified draft release
         shell: bash
         working-directory: assets
         env:
@@ -205,4 +205,22 @@ jobs:
           fi
           remote=$(gh api "$api/commits/tags/$tag" --jq '.sha')
           [[ "$remote" == "$BUILT_COMMIT" ]] || { echo "Tag changed during build" >&2; exit 1; }
-          gh release create "$tag" --repo "$GITHUB_REPOSITORY" --verify-tag --generate-notes "$zip" "$zip.sha256"
+          notes=$(mktemp)
+          trap 'rm -f "$notes"' EXIT
+          if [[ "$tag" == 'v1.2.0' ]]; then
+            gh api -H 'Accept: application/vnd.github.raw+json' \
+              "$api/contents/docs/releases/$tag.md?ref=$BUILT_COMMIT" > "$notes"
+            test -s "$notes"
+          fi
+          hash=$(cut -d' ' -f1 "$zip.sha256")
+          printf '\n### Build verification\n\n- Source: %s\n- SHA-256 (%s): %s\n' "$BUILT_COMMIT" "$zip" "$hash" >> "$notes"
+          gh release create "$tag" --repo "$GITHUB_REPOSITORY" --verify-tag --draft \
+            --title "$tag" --notes-file "$notes" "$zip" "$zip.sha256"
+          gh api --paginate "$api/releases?per_page=100" --slurp |
+            jq -e --arg tag "$tag" --arg zip "$zip" '
+              [.[][] | select(.tag_name == $tag)] as $matches
+              | ($matches | length) == 1
+                and $matches[0].draft == true
+                and ([$matches[0].assets[] | select(.state == "uploaded" and .size > 0) | .name] | sort)
+                    == ([$zip, ($zip + ".sha256")] | sort)
+            '

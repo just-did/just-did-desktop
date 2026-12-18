@@ -124,7 +124,7 @@ powershell -ExecutionPolicy Bypass -File scripts/package.ps1 -RunTests -QtRoot D
 | 触发方式 | 构建的代码 | 下载位置 |
 | --- | --- | --- |
 | 在 **Windows portable release** 工作流点 **Run workflow** | 远端 `main` 在检出时的最新提交，与触发页面所选分支无关 | 该次运行的 **Artifacts**，ZIP 文件名带短提交号，并附 SHA-256；不会创建 Release |
-| 推送新正式版本标签（如 `v1.1.2`） | 标签指向的提交 | 测试通过后发布到同名 **GitHub Release**，附绿色 ZIP 和 SHA-256 |
+| 推送新正式版本标签（如 `v1.1.2`） | 标签指向的提交 | 测试通过后创建同名 **GitHub Release 草稿**（验收后手动公开），附绿色 ZIP 和 SHA-256 |
 
 先把工作流合入 `main`；打正式标签前确认对应提交已包含工作流。标签的版本号必须与 CMake 和 EXE 资源版本一致。不要移动旧标签或用重跑覆盖已发布的资产。当前只生成绿色 ZIP，不生成安装包。
 

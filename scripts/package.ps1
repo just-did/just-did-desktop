@@ -129,9 +129,10 @@ try {
         & $cmake -S $repo -B $BuildDir @options
         if ($LASTEXITCODE -ne 0) { throw "CMake configure failed ($LASTEXITCODE). Retry with a new -BuildDir." }
     }
-    $targets = @('JustDid')
-    if ($RunTests) { $targets += 'justdid_core_tests' }
-    & $cmake --build $BuildDir --config Release --target @targets --parallel 4
+    $buildArgs = @('--build', $BuildDir, '--config', 'Release', '--parallel', '4')
+    # All CTest executables must be built, including future tests.
+    if (-not $RunTests) { $buildArgs += @('--target', 'JustDid') }
+    & $cmake @buildArgs
     if ($LASTEXITCODE -ne 0) { throw "Release build failed ($LASTEXITCODE). For a stale CMake cache, retry with a new -BuildDir." }
     if ($RunTests) {
         $ctest = Join-Path (Split-Path -Parent $cmake) 'ctest.exe'
