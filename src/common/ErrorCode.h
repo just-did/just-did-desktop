@@ -7,5 +7,6 @@ enum class ErrorCode {
     TooManyFiles = -2,         // 请求超限（fetch 文件数 / submit 批大小）
     InvalidParameter = -3,     // 参数无效
     VersionConflict = -4,      // 乐观锁版本冲突（仅本地记录使用，提交接口已废弃）
+    MigrationInProgress = -6,
     SyncBusy = -5              // 同步处理中（锁占用）
 };

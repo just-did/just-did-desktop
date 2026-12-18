@@ -2,6 +2,7 @@
 
 #include <QObject>
 #include <QScopedPointer>
+#include "MigrationStore.h"
 
 class ConfigManager;
 class LogManager;
@@ -23,6 +24,7 @@ public:
     DatabaseManager *databaseManager() const;
     FileManager *fileManager() const;
     DataManager *dataManager() const;
+    MigrationStore &migrationStore() { return mMigrationStore; }
 
 signals:
     void startupCompleted();
@@ -35,5 +37,6 @@ private:
     QScopedPointer<DatabaseManager> mDbMgr;
     QScopedPointer<FileManager> mFileMgr;
     QScopedPointer<DataManager> mDataMgr;
+    MigrationStore mMigrationStore;
     bool mInitialized = false;
 };

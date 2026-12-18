@@ -6,6 +6,7 @@
 #include <QDate>
 #include <QMap>
 
+#include "MigrationWriteGate.h"
 #include "common/Types.h"
 #include "common/ErrorCode.h"
 
@@ -36,6 +37,8 @@ public:
     ErrorCode getIndexOlderThan(const QDate &threshold, QList<IndexEntry> &out);
     // 是否存在「覆盖中」批次（SQL 异常视为 false）
     bool hasPendingBatches();
+    MigrationWriteGate &writeGate() { return mWriteGate; }
+    bool activateMigrationRoot(const QString &candidateRoot, const std::function<bool()> &commit);
     QList<DailyRecord> getDailyRecords(int year, int month, int day);
 
     // Management
@@ -56,6 +59,7 @@ signals:
     void dataChanged(int year, int month, int day);
 
 private:
+    MigrationWriteGate mWriteGate;
     FileManager *mFileMgr;
     DatabaseManager *mDbMgr;
 };

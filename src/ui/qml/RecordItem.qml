@@ -25,6 +25,7 @@ Rectangle {
 
         Text {
             text: root.contentText
+            textFormat: Text.PlainText
             font.pixelSize: 13
             color: "#333"
             wrapMode: Text.Wrap

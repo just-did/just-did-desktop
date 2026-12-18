@@ -6,6 +6,8 @@
 #include <QSqlRecord>
 #include <QFileInfo>
 #include <QDir>
+#include <QUrl>
+#include <QUuid>
 
 bool DatabaseManager::open(const QString &dbPath)
 {
@@ -13,7 +15,8 @@ bool DatabaseManager::open(const QString &dbPath)
     QFileInfo fi(dbPath);
     QDir().mkpath(fi.absolutePath());
 
-    mDb = QSqlDatabase::addDatabase("QSQLITE", "justdid_connection");
+    close();
+    mDb = QSqlDatabase::addDatabase("QSQLITE", "justdid-" + QUuid::createUuid().toString());
     mDb.setDatabaseName(dbPath);
     if (!mDb.open()) {
         return false;
@@ -26,9 +29,41 @@ bool DatabaseManager::open(const QString &dbPath)
 
 void DatabaseManager::close()
 {
-    if (mDb.isOpen()) {
-        mDb.close();
+    if (!mDb.isValid()) return;
+    const auto name = mDb.connectionName();
+    mDb.close();
+    mDb = QSqlDatabase();
+    QSqlDatabase::removeDatabase(name);
+}
+
+bool DatabaseManager::rebindExisting(const QString &dbPath, const std::function<bool()> &commit)
+{
+    const QFileInfo file(dbPath);
+    if (!mDb.isOpen() || !file.isFile() || file.isSymLink() || !commit) return false;
+    const auto name = "justdid-" + QUuid::createUuid().toString();
+    auto candidate = QSqlDatabase::addDatabase("QSQLITE", name);
+    candidate.setConnectOptions("QSQLITE_OPEN_URI");
+    // Opening with mode=rw cannot create a missing candidate. Do not migrate or
+    // change its journal before the prepared digest has been verified.
+    candidate.setDatabaseName(QString::fromLatin1(
+        QUrl::fromLocalFile(file.absoluteFilePath()).toEncoded()) + "?mode=rw");
+    bool ready = false;
+    if (candidate.open()) {
+        QSqlQuery query(candidate);
+        const bool hasIndex = query.exec("SELECT year, month, day, path, file_size, version FROM pc_daliy_report_index LIMIT 0");
+        const bool hasBatches = query.exec("SELECT batch_id, dates, status FROM pc_batch_records LIMIT 0");
+        ready = hasIndex && hasBatches;
     }
+    if (!ready || !commit()) {
+        candidate.close();
+        candidate = QSqlDatabase();
+        QSqlDatabase::removeDatabase(name);
+        return false;
+    }
+    close();
+    mDb = candidate;
+    setPragmas();
+    return true;
 }
 
 void DatabaseManager::setPragmas()
@@ -286,8 +321,8 @@ QList<QPair<QString, QString>> DatabaseManager::getCoveringBatches()
 bool DatabaseManager::hasPendingBatches(bool &out)
 {
     QSqlQuery query(mDb);
-    query.prepare("SELECT COUNT(*) FROM pc_batch_records WHERE status=?");
-    query.addBindValue(Constants::BATCH_STATUS_COVERING);
+    query.prepare("SELECT COUNT(*) FROM pc_batch_records WHERE status<>?");
+    query.addBindValue(Constants::BATCH_STATUS_DONE);
 
     if (!query.exec() || !query.next())
         return false;

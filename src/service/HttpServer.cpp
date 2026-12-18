@@ -115,7 +115,8 @@ void HttpServer::setupRoutes()
         using SC = QHttpServerResponse::StatusCode;
         SC httpCode = SC::Ok;
         int code = resp["code"].toInt();
-        if (code == -5) httpCode = SC::TooManyRequests;
+        if (code == -6) httpCode = SC::Conflict;
+        else if (code == -5) httpCode = SC::TooManyRequests;
         else if (code == -2 || code == -3) httpCode = SC::BadRequest;
         else if (code != 0) httpCode = SC::InternalServerError;
 

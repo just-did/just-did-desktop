@@ -22,7 +22,24 @@ QHash<int, QByteArray> RecordListModel::roleNames() const
 
 void RecordListModel::setRecords(const QList<DailyRecord> &records)
 {
+    QList<DailyRecord> grouped;
+    grouped.reserve(records.size());
+    QHash<QString, qsizetype> rowsByTime;
+    for (const auto &record : records) {
+        const auto prior = rowsByTime.constFind(record.time);
+        if (prior == rowsByTime.cend()) {
+            rowsByTime.insert(record.time, grouped.size());
+            grouped.append(record);
+        } else {
+            // This is a one-day display projection, not a data deduplication.
+            // Preserve each original body (including repeats) in input order.
+            auto &body = grouped[*prior].content;
+            body += QLatin1Char('\n');
+            body += record.content;
+        }
+    }
+
     beginResetModel();
-    mRecords = records;
+    mRecords.swap(grouped);
     endResetModel();
 }

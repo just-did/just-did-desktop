@@ -174,10 +174,10 @@ Window {
                 anchors.bottom: parent.bottom
                 anchors.bottomMargin: 12
                 placeholderText: "输入内容..."
-                enterSubmits: true
+                enterSubmits: !migrationVM.locked
                 autoFocus: true
                 onSubmitRequested: {
-                    if (inputArea.text.trim() !== "") {
+                    if (!migrationVM.locked && inputArea.text.trim() !== "") {
                         floatingInputVM.inputText = inputArea.text
                         floatingInputVM.submitRecord()
                         if (floatingInputVM.inputText === "") {

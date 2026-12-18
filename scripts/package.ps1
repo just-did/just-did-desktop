@@ -169,7 +169,7 @@ try {
     }
     $deployArgs = @(
         '--release', '--no-translations', '--no-compiler-runtime', '--skip-plugin-types', 'qmltooling',
-        '--include-plugins', 'qwindows,qsqlite', '--exclude-plugins', 'qsqlmimer,qsqlodbc,qsqlpsql',
+        '--include-plugins', 'qwindows,qsqlite,qschannelbackend', '--exclude-plugins', 'qsqlmimer,qsqlodbc,qsqlpsql',
         '--qmldir', $qmlSource, '--qml-deploy-dir', $qml,
         '--qtpaths', (Join-Path $qtBin 'qtpaths.exe'), (Join-Path $stage 'JustDid.exe')
     )
@@ -179,7 +179,7 @@ try {
 
     $required = @(
         'JustDid.exe', 'Qt6Core.dll', 'Qt6Quick.dll', 'Qt6Qml.dll', 'Qt6Network.dll', 'Qt6HttpServer.dll',
-        'Qt6Gui.dll', 'Qt6Sql.dll', 'Qt6WebSockets.dll', 'platforms\qwindows.dll', 'sqldrivers\qsqlite.dll',
+        'Qt6Gui.dll', 'Qt6Sql.dll', 'Qt6WebSockets.dll', 'platforms\qwindows.dll', 'sqldrivers\qsqlite.dll', 'tls\qschannelbackend.dll',
         'qml\main.qml', 'qml\MainWindow.qml', 'qml\FloatingWindow.qml', 'qml\QtQuick\qmldir',
         'qml\QtQuick\qtquick2plugin.dll', 'qml\QtQuick\Controls\qtquickcontrols2plugin.dll',
         'qml\QtQuick\Layouts\qquicklayoutsplugin.dll', 'msvcp140.dll', 'vcruntime140.dll', 'vcruntime140_1.dll'

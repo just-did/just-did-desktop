@@ -67,6 +67,9 @@ QJsonObject SyncService::submit(const QByteArray &body, const QString &batchId)
         QMutex &m;
         ~LockGuard() { m.unlock(); }
     } guard{mSyncMutex};
+    MigrationWriteGate::Write write(mDataMgr->writeGate(), true);
+    if (!write) return {{"code", -6}, {"reason", "MIGRATION_IN_PROGRESS"},
+                        {"message", QStringLiteral("迁移中，暂不能同步")}};
 
     // 拿到锁才算开始同步处理（-5 路径不点亮同步状态）
     setSyncing(true);
@@ -220,8 +223,12 @@ SyncService::StagingParse SyncService::parseStagingZip(const QByteArray &zipData
 
 QStringList SyncService::recoverPendingBatches()
 {
+
+
     // 与提交共用同一把同步锁；持锁期间仅做 DB 查询与磁盘 rename，无任何跨线程等待
     QMutexLocker locker(&mSyncMutex);
+    MigrationWriteGate::Write write(mDataMgr->writeGate(), true);
+    if (!write) return {};
 
     QStringList failed;
     const auto covering = mDbMgr->getCoveringBatches();

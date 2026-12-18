@@ -49,6 +49,7 @@ public:
     // 前置门槛：服务已停止 + 无「覆盖中」批次才放行；返回拒绝原因（空串=放行）。
     // 放行时重置已选、跳回当前月并重算阈值计数。
     Q_INVOKABLE QString requestOpen(bool serviceRunning);
+    void resetAfterDataRootChanged();
 
     // 四个清理动作：返回清理日期数
     Q_INVOKABLE int executeSelected();

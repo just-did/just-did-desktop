@@ -335,6 +335,7 @@ Popup {
                         MouseArea {
                             anchors.fill: parent
                             onClicked: {
+                                if (migrationVM.locked) return
                                 var n = storageCleanupVM.executePending(pendingAction)
                                 toastVM.show("已清理 " + n + " 个日期")
                                 pendingAction = ""

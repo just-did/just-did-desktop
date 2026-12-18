@@ -39,6 +39,14 @@ bool AppCore::init()
     dataRoot = QDir(QCoreApplication::applicationDirPath()).absoluteFilePath(dataRoot);
     LogManager::instance()->info(QString("数据根目录：%1").arg(dataRoot));
 
+    QString migrationError;
+    if (!mMigrationStore.open(dataRoot, &migrationError)) {
+        LogManager::instance()->error(QStringLiteral("Migration state prevents opening data: ") + migrationError);
+        emit startupFailed(migrationError);
+        return false;
+    }
+    dataRoot = mMigrationStore.activeRoot();
+
     // 4. DatabaseManager
     mDbMgr.reset(new DatabaseManager());
     if (!mDbMgr->open(dataRoot + "/just_do.db")) {
@@ -54,6 +62,7 @@ bool AppCore::init()
 
     // 6. DataManager
     mDataMgr.reset(new DataManager(mFileMgr.data(), mDbMgr.data()));
+    mDataMgr->writeGate().restore(mMigrationStore.isLocked());
     LogManager::instance()->info("数据管理器初始化完成");
 
     // 7. HttpServer initialization is handled by service layer through startServer()

@@ -6,13 +6,16 @@
 #include <QDate>
 #include <QSqlDatabase>
 #include <optional>
+#include <functional>
 
 #include "common/Types.h"
 
 class DatabaseManager
 {
 public:
+    ~DatabaseManager() { close(); }
     bool open(const QString &dbPath);
+    bool rebindExisting(const QString &dbPath, const std::function<bool()> &commit);
     void close();
 
     std::optional<IndexEntry> getIndexEntry(int year, int month, int day);

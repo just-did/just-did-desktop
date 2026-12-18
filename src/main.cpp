@@ -9,12 +9,13 @@
 #include <QQuickWindow>
 #include <QTimer>
 #include <QIcon>
-
 #include "core/AppCore.h"
 #include "core/DataManager.h"
 #include "service/ReportService.h"
 #include "service/SyncService.h"
 #include "service/HttpServer.h"
+#include "service/MigrationSession.h"
+#include "core/DatabaseManager.h"
 #include "ui/viewmodels/CalendarViewModel.h"
 #include "ui/viewmodels/TimelineViewModel.h"
 #include "ui/viewmodels/FloatingInputViewModel.h"
@@ -73,6 +74,19 @@ int main(int argc, char *argv[])
     // QML engine
     QQmlApplicationEngine engine;
     engine.addImageProvider("qrcode", qrProvider);
+    auto *migrationProvider = new QRCodeProvider();
+    engine.addImageProvider("migrationqr", migrationProvider);
+    MigrationSession migrationVM(appCore->migrationStore(), *appCore->dataManager(),
+                                 *appCore->databaseManager(),
+                                 [migrationProvider](const QString &data) { migrationProvider->setUrl(data); });
+    engine.rootContext()->setContextProperty("migrationVM", &migrationVM);
+    QObject::connect(&migrationVM, &MigrationSession::dataRootChanged, &app, [&]() {
+        calendarVM.loadMonth(calendarVM.currentYear(), calendarVM.currentMonth());
+        timelineVM.selectDate(timelineVM.selectedYear(), timelineVM.selectedMonth(),
+                              timelineVM.selectedDay());
+        storageVM.refreshStats();
+        storageCleanupVM.resetAfterDataRootChanged();
+    });
 
     // Find QML directory relative to executable
     QString qmlDir = QCoreApplication::applicationDirPath() + "/qml";
@@ -145,6 +159,7 @@ int main(int argc, char *argv[])
     // 与提交接口共用同步锁；失败批次 toast 提示 1 秒，无需用户操作。
     // UI 刷新由 dataChanged 接线统一处理（恢复产生的变更会自动触发）。
     QTimer::singleShot(0, &app, [&]() {
+        if (migrationVM.locked()) return;
         const QStringList failed = syncService.recoverPendingBatches();
         if (!failed.isEmpty()) {
             toastVM.show(QString("%1 个批次恢复失败，无需操作").arg(failed.size()));

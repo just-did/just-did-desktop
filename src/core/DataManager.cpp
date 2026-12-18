@@ -5,6 +5,7 @@
 
 #include <QFile>
 #include <QFileInfo>
+#include <QThread>
 #include <QDir>
 #include <QSqlQuery>
 #include <QSqlDatabase>
@@ -18,6 +19,9 @@ DataManager::DataManager(FileManager *fileMgr, DatabaseManager *dbMgr, QObject *
 ErrorCode DataManager::addRecord(int year, int month, int day,
                                   const QString &time, const QString &content)
 {
+    MigrationWriteGate::Write write(mWriteGate);
+    if (!write) return ErrorCode::MigrationInProgress;
+
     // Read existing records
     QList<DailyRecord> records = mFileMgr->readDailyFile(year, month, day);
 
@@ -76,6 +80,9 @@ ErrorCode DataManager::addRecord(int year, int month, int day,
 ErrorCode DataManager::mergeRecords(const QMap<QDate, QList<DailyRecord>> &recordsByDate,
                                      const QString &batchId)
 {
+    MigrationWriteGate::Write write(mWriteGate);
+    if (!write) return ErrorCode::MigrationInProgress;
+
     // 已完成 → 幂等，不重复处理
     QString status = mDbMgr->getBatchStatus(batchId);
     if (status == Constants::BATCH_STATUS_DONE) {
@@ -134,6 +141,9 @@ ErrorCode DataManager::mergeRecords(const QMap<QDate, QList<DailyRecord>> &recor
 
 ErrorCode DataManager::coverBatch(const QString &batchId, const QList<QDate> &dates)
 {
+    MigrationWriteGate::Write write(mWriteGate);
+    if (!write) return ErrorCode::MigrationInProgress;
+
     for (const auto &date : dates) {
         QString snapshotPath = mFileMgr->buildSnapshotPath(batchId, date.year(), date.month(), date.day());
         if (!QFile::exists(snapshotPath)) {
@@ -190,6 +200,17 @@ ErrorCode DataManager::getIndexOlderThan(const QDate &threshold, QList<IndexEntr
     return mDbMgr->getIndexOlderThan(threshold, out) ? ErrorCode::Success : ErrorCode::InternalError;
 }
 
+bool DataManager::activateMigrationRoot(const QString &candidateRoot,
+                                        const std::function<bool()> &commit)
+{
+    // The ordinary UI and HTTP database callers run synchronously on our
+    // owning thread. Migration workers have separate connections and roots.
+    if (QThread::currentThread() != thread() || !mWriteGate.locked()) return false;
+    if (!mDbMgr->rebindExisting(QDir(candidateRoot).filePath("just_do.db"), commit)) return false;
+    mFileMgr->rebindRoot(candidateRoot);
+    return true;
+}
+
 bool DataManager::hasPendingBatches()
 {
     bool has = false;
@@ -203,6 +224,9 @@ QList<DailyRecord> DataManager::getDailyRecords(int year, int month, int day)
 
 bool DataManager::clearDate(int year, int month, int day)
 {
+    MigrationWriteGate::Write write(mWriteGate);
+    if (!write) return false;
+
     mFileMgr->deleteDailyFile(year, month, day);
     mDbMgr->removeIndexEntry(year, month, day);
     emit dataChanged(year, month, day);
@@ -211,6 +235,9 @@ bool DataManager::clearDate(int year, int month, int day)
 
 bool DataManager::clearDateRange(const QDate &start, const QDate &end)
 {
+    MigrationWriteGate::Write write(mWriteGate);
+    if (!write) return false;
+
     QDate d = start;
     while (d <= end) {
         clearDate(d.year(), d.month(), d.day());

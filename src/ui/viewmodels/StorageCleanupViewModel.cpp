@@ -127,7 +127,12 @@ QString StorageCleanupViewModel::requestOpen(bool serviceRunning)
     if (mReportService->hasPendingBatches())
         return QStringLiteral("存在未完成同步批次，请重启应用等待恢复");
 
-    // 放行：重置已选、跳回当前月、重算阈值计数
+    resetAfterDataRootChanged();
+    return {};
+}
+
+void StorageCleanupViewModel::resetAfterDataRootChanged()
+{
     mPicked.clear();
     QDate today = QDate::currentDate();
     mYear = today.year();
@@ -135,7 +140,6 @@ QString StorageCleanupViewModel::requestOpen(bool serviceRunning)
     refresh();
     recomputeThresholds();
     emit pickedChanged();
-    return {};
 }
 
 void StorageCleanupViewModel::recomputeThresholds()
@@ -153,6 +157,7 @@ void StorageCleanupViewModel::recomputeThresholds()
 int StorageCleanupViewModel::executeDates(const QList<QDate> &dates)
 {
     int cleared = mReportService->clearDates(dates);
+    if (cleared == 0) return 0;
 
     // 已删除日期退出已选集合；阈值计数重算
     for (const auto &date : dates)

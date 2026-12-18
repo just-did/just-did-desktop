@@ -4,6 +4,7 @@ import QtQuick.Layouts
 
 Rectangle {
     id: root
+    function openMigration() { migrationPopup.open() }
     color: "#ffffff"
 
     ColumnLayout {
@@ -259,7 +260,7 @@ Rectangle {
                         anchors.fill: parent
                         acceptedButtons: Qt.RightButton
                         onClicked: {
-                            if (mouse.button === Qt.RightButton) {
+                            if (mouse.button === Qt.RightButton && !migrationVM.locked) {
                                 var reason = storageCleanupVM.requestOpen(connectionVM.started)
                                 if (reason !== "") {
                                     toastVM.show(reason)
@@ -350,6 +351,11 @@ Rectangle {
                         }
                     }
                 }
+                Button {
+                    Layout.fillWidth: true
+                    text: migrationVM.locked ? qsTr("数据迁移中") : qsTr("数据迁移")
+                    onClicked: root.openMigration()
+                }
             }
         }
 
@@ -381,7 +387,7 @@ Rectangle {
                 Rectangle {
                     width: 60; height: 34
                     radius: 17
-                    color: "#008cff"
+                    color: migrationVM.locked ? "#a4b5c4" : "#008cff"
 
                     Text {
                         anchors.centerIn: parent
@@ -393,7 +399,7 @@ Rectangle {
                     MouseArea {
                         anchors.fill: parent
                         onClicked: {
-                            if (inputArea.text.trim() !== "") {
+                            if (!migrationVM.locked && inputArea.text.trim() !== "") {
                                 floatingInputVM.inputText = inputArea.text
                                 floatingInputVM.submitRecord()
                                 if (floatingInputVM.inputText === "")
@@ -407,6 +413,11 @@ Rectangle {
     }
 
     // 存储管理弹窗（右键存储区域唤起；模态，点击遮罩销毁）
+    MigrationView {
+        id: migrationPopup
+        controller: migrationVM
+    }
+
     StorageManagePopup {
         id: storageManagePopup
     }

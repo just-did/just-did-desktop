@@ -63,10 +63,13 @@ ErrorCode ReportService::clearDateRange(const QDate &start, const QDate &end)
 
 int ReportService::clearDates(const QList<QDate> &dates)
 {
+    MigrationWriteGate::Write write(mDataMgr->writeGate());
+    if (!write) return 0;
+    int cleared = 0;
     for (const auto &date : dates) {
-        mDataMgr->clearDate(date.year(), date.month(), date.day());
+        if (mDataMgr->clearDate(date.year(), date.month(), date.day())) ++cleared;
     }
-    return dates.size();
+    return cleared;
 }
 
 QJsonObject ReportService::getStorageStats()

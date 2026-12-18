@@ -10,6 +10,7 @@ class FileManager
 {
 public:
     explicit FileManager(const QString &dataRoot);
+    void rebindRoot(const QString &dataRoot) { mDataRoot = dataRoot; }
 
     QList<DailyRecord> readDailyFile(int year, int month, int day);
     bool existsDailyFile(int year, int month, int day);
@@ -38,5 +39,5 @@ private:
     QString dataDir() const;
     void removeEmptyDirs(const QString &path);
 
-    const QString mDataRoot;
+    QString mDataRoot;
 };

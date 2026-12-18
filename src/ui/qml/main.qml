@@ -12,6 +12,8 @@ ApplicationWindow {
 
     property var floatingWin: null
 
+    function openMigration() { mainContent.openMigration() }
+
     // Create floating window independently
     Component.onCompleted: {
         var comp = Qt.createComponent("FloatingWindow.qml")
@@ -104,6 +106,7 @@ ApplicationWindow {
 
         // Main content
         MainWindow {
+            id: mainContent
             width: parent.width
             height: parent.height - 32
         }
