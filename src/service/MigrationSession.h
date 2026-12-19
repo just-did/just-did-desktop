@@ -5,6 +5,7 @@
 #include <QObject>
 #include <QSet>
 #include <QVariantMap>
+#include <QTimer>
 #include <functional>
 
 class DataManager;
@@ -20,9 +21,13 @@ class MigrationSession : public QObject {
     Q_PROPERTY(bool locked READ locked NOTIFY changed)
     Q_PROPERTY(bool activationFailed READ activationFailed NOTIFY changed)
     Q_PROPERTY(QVariantMap preview READ preview NOTIFY changed)
+    Q_PROPERTY(bool serviceRunning READ serviceRunning NOTIFY changed)
+    Q_PROPERTY(QString networkLabel READ networkLabel NOTIFY changed)
 public:
     using QrSink = std::function<void(const QString &)>;
-    MigrationSession(MigrationStore &, DataManager &, DatabaseManager &, QrSink, QObject *parent = nullptr);
+    using NetworkSource = std::function<QVariantList()>;
+    MigrationSession(MigrationStore &, DataManager &, DatabaseManager &, QrSink,
+                     QObject *parent = nullptr, NetworkSource networkSource = {});
     ~MigrationSession() override;
     QString state() const;
     QString message() const { return mMessage; }
@@ -35,6 +40,12 @@ public:
     }
     Q_INVOKABLE void startExport();
     Q_INVOKABLE void startImport();
+    bool serviceRunning() const { return mHttp.port() != 0; }
+    QString networkLabel() const { return mBoundLabel.isEmpty() ? mSelectedLabel : mBoundLabel; }
+    Q_INVOKABLE QVariantList availableNetworks() const;
+    Q_INVOKABLE bool requestNetworkSelection();
+    Q_INVOKABLE bool selectNetwork(const QString &interfaceName, const QString &address);
+    Q_INVOKABLE void stopService();
     Q_INVOKABLE void renewPairing();
     Q_INVOKABLE void cancel();
     Q_INVOKABLE void confirmImport();
@@ -51,6 +62,9 @@ private:
     bool saveTask(const QJsonObject &);
     bool loadManifest();
     void pairing();
+    void closeService();
+    bool transferInProgress() const;
+    void checkBoundNetwork();
     void failure(const QString &description);
     void setNotice(const QString &description);
     QJsonObject status() const;
@@ -63,6 +77,7 @@ private:
     DataManager &mData;
     DatabaseManager &mDb;
     QrSink mQrSink;
+    NetworkSource mNetworkSource;
     MigrationHttpServer mHttp;
     QJsonObject mTask;
     MigrationPackage::Manifest mManifest;
@@ -74,4 +89,8 @@ private:
     QThread *mWorker = nullptr;
     quint64 mQrVersion = 0;
     bool mActivationFailed = false;
+    bool mServicePaused = false;
+    QString mSelectedInterface, mSelectedAddress, mSelectedLabel;
+    QString mBoundInterface, mBoundAddress, mBoundLabel;
+    QTimer mNetworkCheck;
 };

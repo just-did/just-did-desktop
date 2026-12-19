@@ -93,6 +93,20 @@ bool testNetworkAddressSelection()
                  "non-tunnel address must be used as fallback");
     ok &= expect(selectLanAddress({tun}) == "127.0.0.1",
                  "tunnel-only candidates must fall back to loopback");
+    const NetworkAddressCandidate wsl{"172.26.144.1", "01-vEthernet", true, true,
+                                      isVirtualLanAdapterName("vEthernet (WSL)", "adapter-01")};
+    const NetworkAddressCandidate ethernet{"10.0.0.50", "ethernet", true, true,
+                                           isVirtualLanAdapterName("Ethernet", "adapter-02")};
+    ok &= expect(isVirtualLanAdapterName("adapter", "Hyper-V Virtual Ethernet Adapter")
+                     && !isVirtualLanAdapterName("WLAN", "wlan"),
+                 "both adapter names must detect virtual interfaces without excluding WLAN");
+    ok &= expect(selectMigrationLanAddress({wsl, lan}) == lan.address
+                     && selectMigrationLanAddress({lan, wsl}) == lan.address,
+                 "migration must ignore WSL even when it looks like physical Ethernet");
+    ok &= expect(selectMigrationLanAddress({wsl, ethernet}) == ethernet.address,
+                 "migration must still work on physical Ethernet");
+    ok &= expect(selectMigrationLanAddress({wsl, tun, fallback}).isEmpty(),
+                 "migration must not advertise a QR when there is no physical private LAN");
     ok &= expect(selectLanAddress({}) == "127.0.0.1",
                  "empty candidates must fall back to loopback");
     return ok;

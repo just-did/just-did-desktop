@@ -7,6 +7,11 @@ Item {
     id: root
     required property var controller
     property bool askingCancel: false
+    property bool choosingNetwork: false
+    property var networks: []
+    property string networkNotice: ""
+    property bool networkNoticeWarning: false
+    readonly property bool serviceRunning: !!controller && controller.serviceRunning
     readonly property bool migrationLocked: !!controller && controller.locked
     readonly property bool activationFailed: !!controller && controller.activationFailed
     readonly property string statusMessage: controller ? controller.message : ""
@@ -35,7 +40,21 @@ Item {
     }
 
     objectName: "migrationPopup"
-    function resetPage() { askingCancel = false }
+    function resetPage() {
+        askingCancel = false
+        choosingNetwork = false
+        networkNotice = ""
+    }
+
+    function showNetworkNotice(warning) {
+        networkNotice = root.statusMessage
+        networkNoticeWarning = warning
+    }
+
+    onStatusMessageChanged: {
+        if (networkNotice !== statusMessage)
+            networkNotice = ""
+    }
 
     JournalPalette { id: theme }
 
@@ -64,7 +83,7 @@ Item {
                 Layout.fillWidth: true
                 wrapMode: Text.Wrap
                 textFormat: Text.PlainText
-                visible: root.statusMessage !== ""
+                visible: root.statusMessage !== "" && root.statusMessage !== root.networkNotice
                 text: root.statusMessage
                 color: root.phase === "FAILED" ? theme.danger : theme.muted
             }
@@ -79,7 +98,7 @@ Item {
 
             RowLayout {
                 Layout.fillWidth: true
-                visible: !root.migrationLocked && !root.busy && !root.committing
+                visible: !root.migrationLocked && !root.busy && !root.committing && !root.serviceRunning
                 JournalButton {
                     Layout.fillWidth: true
                     text: qsTr("导出到手机")
@@ -98,33 +117,244 @@ Item {
                 visible: root.busy || (root.committing && !root.activationFailed)
             }
 
-            RowLayout {
-                Layout.fillWidth: true
-                visible: root.hasQr
-                spacing: 12
 
-                Rectangle {
-                    Layout.preferredWidth: 157
-                    Layout.preferredHeight: 157
-                    color: theme.paper
-                    border.color: theme.rule
-                    radius: 4
-                    Image {
-                        anchors.fill: parent
-                        anchors.margins: 6
-                        source: root.hasQr ? root.controller.qrImage : ""
-                        fillMode: Image.PreserveAspectFit
-                        smooth: false
-                        cache: false
-                        Accessible.name: qsTr("数据迁移二维码")
+            Rectangle {
+                Layout.fillWidth: true
+                visible: root.awaitingPhone && !root.busy && !root.committing
+                implicitHeight: networkPanel.implicitHeight + 20
+                radius: 8
+                color: theme.tint
+                border.color: theme.rule
+
+                ColumnLayout {
+                    id: networkPanel
+                    anchors.left: parent.left
+                    anchors.right: parent.right
+                    anchors.top: parent.top
+                    anchors.margins: 10
+                    spacing: 7
+
+                    RowLayout {
+                        Layout.fillWidth: true
+                        spacing: 8
+                        Label {
+                            Layout.fillWidth: true
+                            text: qsTr("网络连接")
+                            font.family: theme.face
+                            font.pixelSize: 13
+                            font.weight: Font.DemiBold
+                            color: theme.ink
+                        }
+                        Rectangle {
+                            implicitWidth: serviceBadge.implicitWidth + 14
+                            implicitHeight: 22
+                            radius: 5
+                            color: root.serviceRunning ? theme.blueWash : theme.paper
+                            border.color: root.serviceRunning ? theme.blueWash : theme.rule
+                            Label {
+                                id: serviceBadge
+                                anchors.centerIn: parent
+                                text: root.serviceRunning ? qsTr("运行中") : qsTr("已停止")
+                                font.family: theme.face
+                                font.pixelSize: 11
+                                color: root.serviceRunning ? theme.bluePress : theme.muted
+                            }
+                        }
+                    }
+
+                    Label {
+                        Layout.fillWidth: true
+                        text: !root.controller.networkLabel ? qsTr("未选网卡，将使用自动选择的局域网地址")
+                            : root.controller.networkLabel
+                        textFormat: Text.PlainText
+                        wrapMode: Text.WrapAnywhere
+                        color: theme.muted
+                        font.family: theme.face
+                        font.pixelSize: 12
+                    }
+
+                    RowLayout {
+                        Layout.fillWidth: true
+                        spacing: 8
+                        Item { Layout.fillWidth: true }
+                        JournalButton {
+                            objectName: "migrationSwitchNetwork"
+                            text: qsTr("切换网卡")
+                            quiet: true
+                            onClicked: {
+                                if (root.choosingNetwork) {
+                                    root.choosingNetwork = false
+                                } else {
+                                    root.choosingNetwork = root.controller.requestNetworkSelection()
+                                    if (root.choosingNetwork) {
+                                        root.networks = root.controller.availableNetworks()
+                                        root.networkNotice = ""
+                                    } else {
+                                        root.showNetworkNotice(true)
+                                    }
+                                }
+                            }
+                        }
+                        JournalButton {
+                            objectName: "migrationToggleService"
+                            text: root.serviceRunning ? qsTr("停止服务") : qsTr("启动服务")
+                            highlighted: !root.serviceRunning
+                            onClicked: {
+                                root.choosingNetwork = false
+                                const wasRunning = root.serviceRunning
+                                if (wasRunning)
+                                    root.controller.stopService()
+                                else
+                                    root.controller.renewPairing()
+                                root.showNetworkNotice(wasRunning === root.serviceRunning)
+                            }
+                        }
+                    }
+
+                    Label {
+                        Layout.fillWidth: true
+                        visible: root.networkNotice !== ""
+                        wrapMode: Text.Wrap
+                        textFormat: Text.PlainText
+                        text: root.networkNotice
+                        color: root.networkNoticeWarning ? theme.warning : theme.muted
+                        font.family: theme.face
+                        font.pixelSize: 12
+                    }
+
+                    ColumnLayout {
+                        Layout.fillWidth: true
+                        visible: root.choosingNetwork && !root.serviceRunning
+                        spacing: 4
+                        Label {
+                            Layout.fillWidth: true
+                            text: qsTr("选择手机可以访问的网卡")
+                            wrapMode: Text.Wrap
+                            font.family: theme.face
+                            font.pixelSize: 12
+                            color: theme.muted
+                        }
+                        Repeater {
+                            model: root.networks
+                            Basic.ItemDelegate {
+                                id: networkOption
+                                required property var modelData
+                                objectName: "migrationNetworkOption-" + modelData.interfaceName
+                                Layout.fillWidth: true
+                                Layout.minimumWidth: 0
+                                implicitHeight: 36
+                                leftPadding: 9
+                                rightPadding: 9
+                                hoverEnabled: true
+                                text: modelData.label
+                                highlighted: modelData.label === root.controller.networkLabel
+                                contentItem: RowLayout {
+                                    spacing: 8
+                                    Label {
+                                        Layout.fillWidth: true
+                                        text: {
+                                            const label = networkOption.modelData.label
+                                            const suffix = " · " + networkOption.modelData.address
+                                            return label.endsWith(suffix) ? label.slice(0, -suffix.length) : label
+                                        }
+                                        textFormat: Text.PlainText
+                                        elide: Text.ElideRight
+                                        color: theme.ink
+                                        font.family: theme.face
+                                        font.pixelSize: 12
+                                    }
+                                    Label {
+                                        text: networkOption.modelData.address
+                                        textFormat: Text.PlainText
+                                        color: theme.muted
+                                        font.family: theme.face
+                                        font.pixelSize: 12
+                                    }
+                                }
+                                background: Rectangle {
+                                    radius: 6
+                                    color: networkOption.highlighted || networkOption.hovered ? theme.blueWash : theme.paper
+                                    border.color: networkOption.visualFocus ? theme.blue : theme.rule
+                                    border.width: networkOption.visualFocus ? 2 : 1
+                                }
+                                onClicked: {
+                                    const accepted = root.controller.selectNetwork(modelData.interfaceName, modelData.address)
+                                    if (accepted)
+                                        root.choosingNetwork = false
+                                    root.showNetworkNotice(!accepted)
+                                }
+                            }
+                        }
                     }
                 }
-                Label {
-                    font.family: theme.face
-                    Layout.fillWidth: true
-                    wrapMode: Text.Wrap
-                    text: qsTr("用手机的「迁移中转」扫码。换网络或断线后可重新扫码继续。")
-                    color: theme.muted
+            }
+
+            Rectangle {
+                Layout.fillWidth: true
+                visible: root.hasQr
+                implicitHeight: scanPanel.implicitHeight + 20
+                radius: 8
+                color: theme.paper
+                border.color: theme.rule
+
+                GridLayout {
+                    id: scanPanel
+                    anchors.left: parent.left
+                    anchors.right: parent.right
+                    anchors.top: parent.top
+                    anchors.margins: 10
+                    columns: width >= 320 ? 2 : 1
+                    columnSpacing: 12
+                    rowSpacing: 7
+
+                    Rectangle {
+                        Layout.preferredWidth: 157
+                        Layout.preferredHeight: 157
+                        Layout.alignment: Qt.AlignHCenter | Qt.AlignVCenter
+                        color: theme.paper
+                        border.color: theme.rule
+                        radius: 6
+                        Image {
+                            anchors.fill: parent
+                            anchors.margins: 6
+                            source: root.hasQr ? root.controller.qrImage : ""
+                            fillMode: Image.PreserveAspectFit
+                            smooth: false
+                            cache: false
+                            Accessible.name: qsTr("数据迁移二维码")
+                        }
+                    }
+                    ColumnLayout {
+                        Layout.fillWidth: true
+                        Layout.minimumWidth: 0
+                        Layout.alignment: Qt.AlignVCenter
+                        spacing: 5
+                        Label {
+                            Layout.fillWidth: true
+                            font.family: theme.face
+                            font.pixelSize: 13
+                            font.weight: Font.DemiBold
+                            color: theme.ink
+                            wrapMode: Text.Wrap
+                            text: root.phase === "COMPLETED" ? qsTr("扫码确认完成") : qsTr("用手机扫码")
+                        }
+                        Label {
+                            Layout.fillWidth: true
+                            font.family: theme.face
+                            font.pixelSize: 12
+                            wrapMode: Text.Wrap
+                            text: root.phase === "COMPLETED" ? qsTr("在手机的迁移页面扫描回执码。")
+                                : qsTr("在手机 JustDid 的数据迁移页面扫描这个二维码。")
+                            color: theme.muted
+                        }
+                        JournalButton {
+                            visible: root.awaitingPhone && root.serviceRunning
+                            quiet: true
+                            compact: true
+                            text: qsTr("刷新二维码")
+                            onClicked: root.controller.renewPairing()
+                        }
+                    }
                 }
             }
 
@@ -166,11 +396,6 @@ Item {
             RowLayout {
                 Layout.fillWidth: true
                 visible: root.awaitingPhone || root.migrationLocked
-                JournalButton {
-                    visible: root.awaitingPhone
-                    text: root.phase === "COMPLETED" ? qsTr("显示回执二维码") : qsTr("重新显示二维码")
-                    onClicked: root.controller.renewPairing()
-                }
                 Item { Layout.fillWidth: true }
                 JournalButton {
                     visible: root.migrationLocked && !root.busy && !root.committing
