@@ -2,6 +2,7 @@ add_library(justdid_service STATIC
     ReportService.cpp
     SyncService.cpp
     HttpServer.cpp
+    SnapshotArchive.cpp
     MigrationPackage.cpp
     MigrationHttpServer.cpp
     MigrationSession.cpp

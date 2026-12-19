@@ -1,4 +1,4 @@
-#include "MigrationData.h"
+#include "TransferData.h"
 #include "FileManager.h"
 #include "common/Constants.h"
 
@@ -21,7 +21,7 @@
 #include <algorithm>
 #include <limits>
 
-namespace MigrationData {
+namespace TransferData {
 namespace {
 
 constexpr qint64 MaximumDayBytes = 64 * 1024 * 1024;
@@ -503,4 +503,4 @@ bool validateCandidate(const QString &candidateRoot, QString *error)
     return true;
 }
 
-} // namespace MigrationData
+} // namespace TransferData

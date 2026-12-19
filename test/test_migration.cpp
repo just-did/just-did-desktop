@@ -5,6 +5,8 @@
 #include "core/MigrationStore.h"
 #include "core/MigrationWriteGate.h"
 #include "service/MigrationPackage.h"
+#include "core/TransferData.h"
+#include "service/SnapshotArchive.h"
 #include <QCoreApplication>
 #include <QDir>
 #include <QFile>
@@ -66,6 +68,29 @@ int main(int argc, char **argv)
     CHECK(MigrationPackage::parseManifest(raw, read, &error));
     const auto hash = QString::fromLatin1(MigrationPackage::manifestHash(raw));
     CHECK(MigrationPackage::extract(read, parts, received, &error));
+
+    // The shared ZIP layer can round-trip directly, without transport parts.
+    const auto localZip = fixture.filePath("single.zip");
+    const auto localStaging = fixture.filePath("single-unpacked");
+    SnapshotArchive::Inventory inventory;
+    CHECK(SnapshotArchive::write(snapshot, localZip, inventory, &error));
+    CHECK(inventory.fileCount == manifest.fileCount && inventory.unpackedBytes == manifest.unpackedBytes);
+    CHECK(!SnapshotArchive::write(snapshot, localZip, inventory, &error));
+    CHECK(QDir().mkpath(localStaging));
+    CHECK(SnapshotArchive::extract(localZip, localStaging, inventory, &error));
+    CHECK(!SnapshotArchive::extract(localZip, localStaging, inventory, &error));
+    CHECK(!QFileInfo::exists(QDir(localStaging).filePath("just_do.db")));
+    for (const auto &name : {"data/2026/12/01.txt", "metadata/index.json", "metadata/completed-batches.json"}) {
+        QFile localFile(QDir(localStaging).filePath(name)), qrFile(QDir(received).filePath(name));
+        CHECK(localFile.open(QIODevice::ReadOnly) && qrFile.open(QIODevice::ReadOnly));
+        CHECK(localFile.readAll() == qrFile.readAll());
+    }
+    TransferData::Counts localCounts;
+    const auto localCandidate = fixture.filePath("local-candidate");
+    CHECK(TransferData::buildCandidate(b, localStaging, localCandidate, &localCounts, &error));
+    CHECK(localCounts.existing == 1 && localCounts.added == 1 && localCounts.total == 2);
+    CHECK(TransferData::validateCandidate(localCandidate, &error));
+    CHECK(FileManager(b).readDailyFile(date.year(), date.month(), date.day()).size() == 1);
 
     {
         MigrationStore store;

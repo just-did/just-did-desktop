@@ -1,0 +1,35 @@
+name: Windows PR checks
+
+on:
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: windows-pr-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+jobs:
+  build-and-test:
+    runs-on: windows-2022
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - name: Install Qt 6.8.3 for MSVC 2022 x64
+        uses: jurplel/install-qt-action@b344308e4483fc892e0d27b3cd1b173ebdd95f06 # v4
+        with:
+          version: '6.8.3'
+          host: windows
+          target: desktop
+          arch: win64_msvc2022_64
+          modules: 'qthttpserver qtwebsockets'
+      - name: Configure
+        run: cmake -S . -B build/pr -G 'Visual Studio 17 2022' -A x64
+      - name: Build
+        run: cmake --build build/pr --config Release --parallel 2
+      - name: Test
+        run: ctest --test-dir build/pr -C Release --output-on-failure
