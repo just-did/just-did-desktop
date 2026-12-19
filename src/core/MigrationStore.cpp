@@ -134,7 +134,7 @@ bool validTask(const QJsonObject &task)
 {
     const auto id = task.value("taskId").toString();
     const auto role = task.value("role").toString();
-    return MigrationStore::validId(id) && (role == "import" || role == "export")
+    return MigrationStore::validId(id) && (role == "import" || role == "export" || MigrationStore::localTask(task))
         && !task.value("state").toString().isEmpty();
 }
 
@@ -204,7 +204,7 @@ bool MigrationStore::open(const QString &configuredRoot, QString *error)
     }
     if (!mTask.isEmpty() && !validTask(mTask))
         return fail(error, "MIGRATION_TASK_INVALID");
-    return recoverCommit(error);
+    return recoverLocalCommit(error) && recoverCommit(error);
 }
 
 QString MigrationStore::taskDir(const QString &taskId) const
@@ -306,6 +306,7 @@ QJsonObject MigrationStore::lastImportReceipt(QString *error) const
     QJsonObject pointer;
     if (!readObject(QDir(mStateDir).filePath("active-root.json"), pointer, error)
         || pointer.isEmpty()) return {};
+    if (pointer.contains("backupHash")) return {};
     auto result = receipt(pointer.value("exportId").toString(), error);
     if (!result.isEmpty() && result.value("importId") != pointer.value("importId")) {
         fail(error, "MIGRATION_RECEIPT_CONFLICT");
@@ -391,7 +392,8 @@ bool MigrationStore::completePreparedCommit(QString *error)
 {
     if (!mLock || !mLock->isLocked() || !mPrepared)
         return fail(error, "MIGRATION_COMMIT_NOT_PREPARED");
-    return recoverCommit(error);
+    return localTask(mTask) || present(QDir(mStateDir).filePath("local-commit.json"))
+        ? recoverLocalCommit(error) : recoverCommit(error);
 }
 
 bool MigrationStore::recoverCommit(QString *error)
@@ -452,10 +454,15 @@ bool MigrationStore::recoverCommit(QString *error)
                     return fail(error, "MIGRATION_ROLLBACK_FAILED");
             } else {
                 const auto oldExport = oldPointer.value("exportId").toString();
-                auto oldReceipt = receipt(oldExport, error);
+                bool verified = false;
+                if (oldPointer.contains("backupHash")) {
+                    verified = hasImportedBackup(oldPointer.value("backupHash").toString(), error);
+                } else {
+                    const auto oldReceipt = receipt(oldExport, error);
+                    verified = !oldReceipt.isEmpty() && oldReceipt.value("importId").toString() == oldId;
+                }
                 if (oldPointer.value("schema").toInt() != 1 || oldPointer.value("importId").toString() != oldId
-                    || oldReceipt.isEmpty() || oldReceipt.value("importId").toString() != oldId
-                    || !writeObject(pointer, oldPointer, error))
+                    || !verified || !writeObject(pointer, oldPointer, error))
                     return fail(error, "MIGRATION_ROLLBACK_FAILED");
             }
             mActiveRoot = oldRoot;
@@ -478,5 +485,126 @@ bool MigrationStore::recoverCommit(QString *error)
         || !removeMetadata(path, error)) return false;
     mPrepared = false;
     discardTemporary(importId, false);
+    return true;
+}
+
+bool MigrationStore::localTask(const QJsonObject &task)
+{
+    const auto role = task.value("role").toString();
+    return role == "local-import" || role == "local-export";
+}
+
+bool MigrationStore::hasImportedBackup(const QString &hash, QString *error) const
+{
+    if (error) error->clear();
+    if (!mLock || !mLock->isLocked() || !validHash(hash))
+        return fail(error, "BACKUP_RECEIPT_REQUEST_INVALID");
+    const auto dir = QDir(mStateDir).filePath("backup-receipts");
+    if (!present(dir)) return false;
+    QJsonObject result;
+    if (!safeDirectory(dir, false, error)
+        || !readObject(QDir(dir).filePath(hash + ".json"), result, error) || result.isEmpty())
+        return false;
+    if (result.value("schema").toInt() != 1 || result.value("backupHash").toString() != hash
+        || !validId(result.value("importId").toString()))
+        return fail(error, "BACKUP_RECEIPT_INVALID");
+    return true;
+}
+
+bool MigrationStore::prepareLocalCommit(const QString &id, const QString &hash, QString *error)
+{
+    if (error) error->clear();
+    const QDir state(mStateDir);
+    const auto path = state.filePath("local-commit.json");
+    const auto candidate = candidateRoot(id);
+    if (!mLock || !mLock->isLocked() || mPrepared || !validId(id) || !validHash(hash)
+        || mTask.value("role").toString() != "local-import" || mTask.value("taskId").toString() != id
+        || candidate.isEmpty() || samePath(candidate, mActiveRoot)
+        || present(path) || present(state.filePath("commit.json")))
+        return fail(error, "BACKUP_COMMIT_REQUEST_INVALID");
+    QString check;
+    if (hasImportedBackup(hash, &check)) return fail(error, "BACKUP_ALREADY_IMPORTED");
+    if (!check.isEmpty()) { if (error) *error = check; return false; }
+    if (!safeDirectory(candidate, false, error) || !MigrationData::validateCandidate(candidate, error))
+        return false;
+    const auto digest = candidateDigest(candidate);
+    if (digest.isEmpty()) return fail(error, "MIGRATION_CANDIDATE_HASH_FAILED");
+    QJsonObject oldPointer;
+    if (!readObject(state.filePath("active-root.json"), oldPointer, error)) return false;
+    const QJsonObject journal{{"schema", 1}, {"importId", id}, {"backupHash", hash},
+                              {"oldRoot", mActiveRoot}, {"oldPointer", oldPointer},
+                              {"candidateSha256", QString::fromLatin1(digest)}};
+    if (!writeObject(path, journal, error)) return false;
+    mPrepared = true;
+    return true;
+}
+
+bool MigrationStore::recoverLocalCommit(QString *error)
+{
+    if (error) error->clear();
+    const QDir state(mStateDir);
+    const auto path = state.filePath("local-commit.json");
+    QJsonObject journal;
+    if (!readObject(path, journal, error)) return false;
+    if (journal.isEmpty()) return true;
+    mPrepared = true;
+    const auto id = journal.value("importId").toString();
+    const auto hash = journal.value("backupHash").toString();
+    const auto digest = journal.value("candidateSha256").toString();
+    const auto oldRoot = journal.value("oldRoot").toString();
+    const auto oldPointer = journal.value("oldPointer").toObject();
+    const auto candidate = candidateRoot(id);
+    const auto oldId = QFileInfo(oldRoot).fileName();
+    const auto oldCandidate = candidateRoot(oldId);
+    const auto pointer = state.filePath("active-root.json");
+    const QJsonObject newPointer{{"schema", 1}, {"importId", id}, {"backupHash", hash}};
+    QJsonObject diskPointer;
+    if (!readObject(pointer, diskPointer, error)) return false;
+    const bool pointedAtNew = samePath(mActiveRoot, candidate);
+    if (journal.value("schema").toInt() != 1 || !validHash(hash) || !validHash(digest)
+        || candidate.isEmpty() || samePath(oldRoot, candidate)
+        || (samePath(oldRoot, mBaseRoot) ? !oldPointer.isEmpty()
+            : (oldCandidate.isEmpty() || !samePath(oldCandidate, oldRoot)
+               || oldPointer.value("schema").toInt() != 1
+               || oldPointer.value("importId").toString() != oldId))
+        || (pointedAtNew ? diskPointer != newPointer
+            : (!samePath(mActiveRoot, oldRoot) || diskPointer != oldPointer))
+        || (!mTask.isEmpty() && (mTask.value("role").toString() != "local-import"
+                                || mTask.value("taskId").toString() != id)))
+        return fail(error, "BACKUP_JOURNAL_INVALID");
+    const auto dir = state.filePath("backup-receipts");
+    if (!safeDirectory(dir, true, error)) return false;
+    const auto receiptPath = QDir(dir).filePath(hash + ".json");
+    QJsonObject receipt;
+    if (!readObject(receiptPath, receipt, error)) return false;
+    if ((!receipt.isEmpty() && (receipt != newPointer || !pointedAtNew))
+        || (mTask.isEmpty() && receipt.isEmpty()))
+        return fail(error, "BACKUP_JOURNAL_CONFLICT");
+
+    if (!safeDirectory(candidate, false, error)
+        || QString::fromLatin1(candidateDigest(candidate)) != digest
+        || !MigrationData::validateCandidate(candidate, error)) {
+        if (!receipt.isEmpty() || !MigrationData::validateCandidate(oldRoot, error))
+            return fail(error, "BACKUP_RECOVERY_REQUIRES_REVIEW");
+        if (pointedAtNew) {
+            if (oldPointer.isEmpty() ? !removeMetadata(pointer, error)
+                                     : !writeObject(pointer, oldPointer, error))
+                return false;
+            mActiveRoot = oldRoot;
+        }
+        if (!removeMetadata(path, error)) return false;
+        mPrepared = false;
+        if (error) error->clear();
+        return true; // Keep the uncommitted task locked until explicit cleanup.
+    }
+
+    if (!pointedAtNew) {
+        if (!writeObject(pointer, newPointer, error)) return false;
+        mActiveRoot = candidate;
+    }
+    if ((receipt.isEmpty() && !writeObject(receiptPath, newPointer, error))
+        || !clearTaskFile(error) || !removeMetadata(path, error)) return false;
+    mPrepared = false;
+    discardTemporary(id, false);
     return true;
 }

@@ -3,6 +3,7 @@ add_library(justdid_service STATIC
     SyncService.cpp
     HttpServer.cpp
     SnapshotArchive.cpp
+    LocalBackup.cpp
     MigrationPackage.cpp
     MigrationHttpServer.cpp
     MigrationSession.cpp
@@ -11,6 +12,7 @@ add_library(justdid_service STATIC
 target_link_libraries(justdid_service PUBLIC
     justdid_core
     Qt6::Core
+    Qt6::Gui
     Qt6::Network
     Qt6::HttpServer
     MINIZIP::minizip

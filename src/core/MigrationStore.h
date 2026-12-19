@@ -12,6 +12,7 @@ class MigrationStore
 public:
     bool open(const QString &configuredRoot, QString *error = nullptr);
     static bool validId(const QString &id);
+    QString baseRoot() const { return mBaseRoot; }
     QString activeRoot() const { return mActiveRoot; }
     QString stateDir() const { return mStateDir; }
     QString taskDir(const QString &taskId) const;
@@ -37,8 +38,13 @@ public:
                        QString *error = nullptr);
     bool completePreparedCommit(QString *error = nullptr);
 
+    bool prepareLocalCommit(const QString &id, const QString &hash, QString *error = nullptr);
+    bool hasImportedBackup(const QString &hash, QString *error = nullptr) const;
+    static bool localTask(const QJsonObject &task);
+
 private:
     bool recoverCommit(QString *error);
+    bool recoverLocalCommit(QString *error);
     bool clearTaskFile(QString *error);
     bool ensureReceipt(const QString &directory, const QString &exportId,
                        const QJsonObject &receipt, QString *error);

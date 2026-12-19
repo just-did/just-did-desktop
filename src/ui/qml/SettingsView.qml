@@ -8,19 +8,22 @@ Basic.Popup {
     objectName: "settingsPopup"
 
     property var migrationController
+    property var backupController
+    readonly property bool backupLocked: !!backupController && backupController.locked
     readonly property bool migrationLocked: !!migrationController && migrationController.locked
     property string notice: ""
     property string preferredAction: "migration"
     property string activePage: "overview"
     signal migrationRequested()
     signal storageRequested()
+    signal backupRequested()
 
     modal: true
     focus: true
     closePolicy: Popup.NoAutoClose
     anchors.centerIn: Overlay.overlay
     width: Overlay.overlay ? Math.min(440, Overlay.overlay.width - 24) : 440
-    height: Overlay.overlay ? Math.min(388, Overlay.overlay.height - 24) : 388
+    height: Overlay.overlay ? Math.min(420, Overlay.overlay.height - 24) : 420
     padding: 16
 
     function focusPage() {
@@ -74,6 +77,7 @@ Basic.Popup {
             Label {
                 Layout.fillWidth: true
                 text: root.activePage === "migration" ? qsTr("数据迁移")
+                    : root.activePage === "backup" ? qsTr("备份与导入")
                     : root.activePage === "storage" ? qsTr("存储管理") : qsTr("数据管理")
                 color: theme.ink
                 font.family: theme.face
@@ -94,7 +98,7 @@ Basic.Popup {
         StackLayout {
             Layout.fillWidth: true
             Layout.fillHeight: true
-            currentIndex: root.activePage === "migration" ? 1 : root.activePage === "storage" ? 2 : 0
+            currentIndex: root.activePage === "migration" ? 1 : root.activePage === "storage" ? 2 : root.activePage === "backup" ? 3 : 0
 
             ColumnLayout {
                 spacing: 10
@@ -144,6 +148,7 @@ Basic.Popup {
 
                         JournalButton {
                             id: migrationButton
+                            enabled: !root.backupLocked
                             objectName: "settingsMigrationButton"
                             text: root.migrationLocked ? qsTr("继续") : qsTr("打开")
                             Accessible.name: root.migrationLocked ? qsTr("继续数据迁移") : qsTr("打开数据迁移")
@@ -197,6 +202,12 @@ Basic.Popup {
                     }
                 }
 
+                JournalButton {
+                    objectName: "settingsBackupButton"
+                    Layout.fillWidth: true
+                    text: qsTr("备份与导入")
+                    onClicked: root.backupRequested()
+                }
                 Label {
                     objectName: "settingsNotice"
                     Layout.fillWidth: true
@@ -219,6 +230,10 @@ Basic.Popup {
             StorageManagePopup {
                 id: storagePage
                 onFinished: root.showPage("overview")
+            }
+            LocalBackupView {
+                controller: root.backupController
+                migrationLocked: root.migrationLocked
             }
         }
     }
