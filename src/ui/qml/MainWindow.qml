@@ -311,9 +311,13 @@ Rectangle {
                 Rectangle {
                     id: toolsPaper
                     objectName: "phoneSyncCard"
+                    property bool choosingNetwork: false
+                    property var networkOptions: []
                     Layout.fillWidth: true
                     Layout.fillHeight: true
-                    Layout.minimumHeight: header.implicitHeight + storageRow.implicitHeight + padding * 2 + 30
+                    Layout.minimumHeight: header.implicitHeight + storageRow.implicitHeight + padding * 2
+                        + (addressLine.visible ? addressLine.implicitHeight + 6 : 0)
+                        + (syncNotice.visible ? syncNotice.implicitHeight + 6 : 0) + 30
                     readonly property int padding: root.compact ? 8 : 10
                     color: theme.paper
                     radius: 12
@@ -349,14 +353,55 @@ Rectangle {
                             }
 
                             JournalButton {
+                                objectName: "phoneSyncSwitchNetwork"
+                                compact: true
+                                quiet: true
+                                text: qsTr("切换网卡")
+                                onClicked: {
+                                    if (toolsPaper.choosingNetwork) {
+                                        toolsPaper.choosingNetwork = false
+                                        return
+                                    }
+                                    toolsPaper.choosingNetwork = connectionVM.requestNetworkSelection()
+                                    if (toolsPaper.choosingNetwork)
+                                        toolsPaper.networkOptions = connectionVM.availableNetworks()
+                                }
+                            }
+
+                            JournalButton {
                                 objectName: "phoneSyncToggle"
                                 text: connectionVM.started ? qsTr("停止") : qsTr("启动")
                                 compact: true
                                 onClicked: {
+                                    toolsPaper.choosingNetwork = false
                                     if (connectionVM.started) connectionVM.stopServer()
                                     else connectionVM.startServer()
                                 }
                             }
+                        }
+
+                        Label {
+                            id: addressLine
+                            Layout.fillWidth: true
+                            visible: text !== ""
+                            text: connectionVM.networkLabel
+                            textFormat: Text.PlainText
+                            elide: Text.ElideRight
+                            font.family: theme.face
+                            font.pixelSize: 11
+                            color: theme.muted
+                        }
+
+                        Label {
+                            id: syncNotice
+                            Layout.fillWidth: true
+                            visible: text !== ""
+                            text: connectionVM.networkNotice
+                            textFormat: Text.PlainText
+                            wrapMode: Text.Wrap
+                            font.family: theme.face
+                            font.pixelSize: 11
+                            color: connectionVM.networkWarning ? theme.warning : theme.muted
                         }
 
                         Rectangle {
@@ -374,7 +419,7 @@ Rectangle {
                                 anchors.centerIn: parent
                                 width: Math.floor(Math.max(0, Math.min(qrWell.width, qrWell.height) - 8))
                                 height: width
-                                visible: connectionVM.started
+                                visible: connectionVM.started && connectionVM.localIP !== "127.0.0.1"
                                 function refreshSource() {
                                     source = connectionVM.started && connectionVM.qrVersion > 0
                                         ? "image://qrcode/current?v=" + connectionVM.qrVersion : ""
@@ -393,13 +438,37 @@ Rectangle {
                             Label {
                                 anchors.centerIn: parent
                                 width: Math.max(0, parent.width - 16)
-                                visible: !connectionVM.started
-                                text: qsTr("启动后，用手机扫描二维码")
+                                visible: !toolsPaper.choosingNetwork && !qrImage.visible
+                                text: connectionVM.started ? qsTr("当前没有可扫码的局域网地址")
+                                    : qsTr("启动后，用手机扫描二维码")
                                 horizontalAlignment: Text.AlignHCenter
                                 wrapMode: Text.Wrap
                                 font.family: theme.face
                                 font.pixelSize: 11
                                 color: theme.muted
+                            }
+
+                            ListView {
+                                objectName: "phoneSyncNetworkOptions"
+                                anchors.fill: parent
+                                anchors.margins: 4
+                                visible: toolsPaper.choosingNetwork && !connectionVM.started
+                                clip: true
+                                spacing: 4
+                                model: toolsPaper.networkOptions
+                                ScrollBar.vertical: ScrollBar { policy: ScrollBar.AsNeeded }
+                                delegate: JournalButton {
+                                    required property var modelData
+                                    objectName: "phoneSyncNic-" + modelData.name
+                                    width: ListView.view.width - 8
+                                    compact: true
+                                    highlighted: modelData.label === connectionVM.networkLabel
+                                    text: modelData.label
+                                    onClicked: {
+                                        if (connectionVM.selectNetwork(modelData.name, modelData.address))
+                                            toolsPaper.choosingNetwork = false
+                                    }
+                                }
                             }
                         }
 

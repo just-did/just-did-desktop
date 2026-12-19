@@ -6,6 +6,8 @@
 #include "core/MigrationWriteGate.h"
 #include "service/MigrationPackage.h"
 #include "service/MigrationSession.h"
+#include "service/HttpServer.h"
+#include "service/SyncService.h"
 #include "core/TransferData.h"
 #include "service/SnapshotArchive.h"
 #include "service/LocalBackup.h"
@@ -101,6 +103,57 @@ static bool waitFor(const std::function<bool()> &done)
         QThread::msleep(5);
     }
     return done();
+}
+
+static int syncHttp(const QUrl &base, const QString &path, const QByteArray &body = {})
+{
+    QUrl endpoint = base;
+    endpoint.setPath(path);
+    QNetworkAccessManager client;
+    client.setProxy(QNetworkProxy(QNetworkProxy::NoProxy));
+    QNetworkRequest request(endpoint);
+    request.setHeader(QNetworkRequest::ContentTypeHeader, QStringLiteral("application/json"));
+    auto *reply = body.isEmpty() ? client.get(request) : client.post(request, body);
+    QEventLoop wait;
+    QObject::connect(reply, &QNetworkReply::finished, &wait, &QEventLoop::quit);
+    QTimer::singleShot(4000, reply, [reply] { reply->abort(); });
+    if (!reply->isFinished()) wait.exec();
+    return reply->attribute(QNetworkRequest::HttpStatusCodeAttribute).toInt();
+}
+
+static int testSyncNetworkLifecycle(const QString &root)
+{
+    const auto path = QDir(root).filePath("sync-network");
+    CHECK(QDir().mkpath(path));
+    DatabaseManager db;
+    CHECK(db.open(QDir(path).filePath("just_do.db")));
+    FileManager files(path);
+    DataManager data(&files, &db);
+    CHECK(data.addRecord(2026, 12, 1, "08:10", "sync test") == ErrorCode::Success);
+    SyncService sync(&data, &db);
+    HttpServer server(&sync);
+
+    CHECK(!server.startOnAddress(0, "0.0.0.0") && server.qrCodeUrl().isEmpty());
+    CHECK(server.startOnAddress(0, "127.0.0.1"));
+    const QUrl first(server.qrCodeUrl());
+    CHECK(first.host() == "127.0.0.1" && first.port() > 0);
+    CHECK(!server.startOnAddress(first.port(), "127.0.0.2"));
+    CHECK(server.qrCodeUrl() == first.toString());
+    CHECK(syncHttp(first, "/health") == 200);
+    CHECK(!server.hasActiveSync());
+    CHECK(syncHttp(first, "/sync/fetch-index", R"({"dates":["20261201"]})") == 200);
+    CHECK(server.hasActiveSync());
+    server.stop();
+    CHECK(server.qrCodeUrl().isEmpty());
+    CHECK(syncHttp(first, "/health") == 0);
+    CHECK(server.startOnAddress(first.port(), "127.0.0.2"));
+    const QUrl second(server.qrCodeUrl());
+    CHECK(second.host() == "127.0.0.2" && second.port() == first.port());
+    CHECK(syncHttp(second, "/health") == 200);
+    CHECK(syncHttp(second, "/sync/fetch", R"({"dates":["20261201"]})") == 200);
+    CHECK(syncHttp(first, "/health") == 0); // Simulate rescanning the former interface.
+    server.stop();
+    return 0;
 }
 
 static int testNetworkLifecycle(const QString &root)
@@ -233,6 +286,7 @@ int main(int argc, char **argv)
     QTemporaryDir fixture;
     CHECK(fixture.isValid());
 #ifdef Q_OS_WIN
+    CHECK(testSyncNetworkLifecycle(fixture.path()) == 0);
     CHECK(testNetworkLifecycle(fixture.path()) == 0);
 #endif
     const auto a = fixture.filePath("a"), b = fixture.filePath("b");

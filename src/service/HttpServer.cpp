@@ -22,72 +22,60 @@ HttpServer::~HttpServer()
 
 bool HttpServer::start(int port)
 {
-    LogManager::instance()->info(QString("[HttpServer] 启动 HTTP 服务, 端口=%1 ...").arg(port));
+    return startOnAddress(port, selectLanAddress(networkCandidates()));
+}
 
-    // Clean up any previous listeners (use deleteLater to avoid crash during signal chains)
-    if (mTcpServer) { mTcpServer->close(); }
-    if (mServer) { mServer->deleteLater(); mServer = nullptr; }
-    if (mTcpServer) { mTcpServer->deleteLater(); mTcpServer = nullptr; }
+bool HttpServer::startOnAddress(int port, const QString &address)
+{
+    if (mTcpServer || port < 0 || port > 65535) return false;
+    const QHostAddress host(address);
+    if (host.protocol() != QAbstractSocket::IPv4Protocol || host.toIPv4Address() == 0) return false;
 
-    mPort = port;
-    mTcpServer = new QTcpServer(this);
-    mServer = new QHttpServer(this);
-
-    setupRoutes();
-
-    if (!mTcpServer->listen(QHostAddress::AnyIPv4, port)) {
-        QString err = mTcpServer->errorString();
-        LogManager::instance()->error(QString("[HttpServer] 监听端口 %1 失败: %2").arg(port).arg(err));
+    auto *tcp = new QTcpServer(this);
+    auto *http = new QHttpServer(this);
+    if (!tcp->listen(host, static_cast<quint16>(port)) || !http->bind(tcp)) {
+        delete http;
+        delete tcp;
         return false;
     }
-
-    mServer->bind(mTcpServer);
-
-    // Log server info
-    QString localIP = getLocalIP();
-    QString qrUrl = QString("http://%1:%2").arg(localIP).arg(port);
-    LogManager::instance()->info(QString("[HttpServer] HTTP 服务启动成功: %1").arg(qrUrl));
-
-    emit started(port);
+    mTcpServer = tcp;
+    mServer = http;
+    mAddress = host.toString();
+    mPort = tcp->serverPort();
+    mActivity.invalidate();
+    setupRoutes();
+    emit started(mPort);
     return true;
+}
+
+bool HttpServer::hasActiveSync() const
+{
+    return mSyncService->isSyncing() || (mActivity.isValid() && mActivity.elapsed() < 3000);
 }
 
 void HttpServer::stop()
 {
-    LogManager::instance()->info("[HttpServer] stop() 开始");
-
-    // 先关闭 TCP 监听，阻止新连接到达
-    if (mTcpServer) {
-        LogManager::instance()->info("[HttpServer] stop() - 关闭 QTcpServer 监听...");
-        mTcpServer->close();
-        LogManager::instance()->info("[HttpServer] stop() - QTcpServer 监听已关闭");
-    }
-
-    // 使用 deleteLater 延迟销毁，避免在信号链中直接 delete 导致崩溃
-    // QHttpServer 和 QTcpServer 内部有事件队列交互，需要事件循环处理完再释放
-    if (mServer) {
-        LogManager::instance()->info("[HttpServer] stop() - 延迟销毁 QHttpServer...");
-        mServer->deleteLater();
-        mServer = nullptr;
-        LogManager::instance()->info("[HttpServer] stop() - QHttpServer 已标记删除");
-    }
-
-    if (mTcpServer) {
-        LogManager::instance()->info("[HttpServer] stop() - 延迟销毁 QTcpServer...");
-        mTcpServer->deleteLater();
-        mTcpServer = nullptr;
-        LogManager::instance()->info("[HttpServer] stop() - QTcpServer 已标记删除");
-    }
-
-    LogManager::instance()->info("[HttpServer] stop() - 发送 stopped 信号...");
+    if (!mTcpServer) return;
+    auto *tcp = mTcpServer;
+    auto *http = mServer;
+    mTcpServer = nullptr;
+    mServer = nullptr;
+    mAddress.clear();
+    mPort = 0;
+    mActivity.invalidate();
+    tcp->close();
+    // Both were parented here; discard the HTTP generation after closing the listener.
+    http->deleteLater();
+    tcp->deleteLater();
     emit stopped();
-    LogManager::instance()->info("[HttpServer] stop() 完成");
 }
 
 void HttpServer::setupRoutes()
 {
+    const auto *generation = mServer;
     // GET /health
-    mServer->route("/health", [this](const QHttpServerRequest &request) {
+    mServer->route("/health", [this, generation](const QHttpServerRequest &request) {
+        if (generation != mServer) return QHttpServerResponse(QHttpServerResponse::StatusCode::ServiceUnavailable);
         Q_UNUSED(request)
         QJsonObject resp = mSyncService->healthCheck();
         QByteArray body = QJsonDocument(resp).toJson(QJsonDocument::Compact);
@@ -95,7 +83,8 @@ void HttpServer::setupRoutes()
     });
 
     // POST /sync/submit
-    mServer->route("/sync/submit", [this](const QHttpServerRequest &request) {
+    mServer->route("/sync/submit", [this, generation](const QHttpServerRequest &request) {
+        if (generation != mServer) return QHttpServerResponse(QHttpServerResponse::StatusCode::ServiceUnavailable);
         if (request.method() != QHttpServerRequest::Method::Post) {
             return QHttpServerResponse(QHttpServerResponse::StatusCode::MethodNotAllowed);
         }
@@ -110,7 +99,9 @@ void HttpServer::setupRoutes()
                                        QHttpServerResponse::StatusCode::BadRequest);
         }
 
+        mActivity.start();
         QJsonObject resp = mSyncService->submit(request.body(), batchId);
+        mActivity.start();
 
         using SC = QHttpServerResponse::StatusCode;
         SC httpCode = SC::Ok;
@@ -126,7 +117,8 @@ void HttpServer::setupRoutes()
     });
 
     // POST /sync/fetch
-    mServer->route("/sync/fetch", [this](const QHttpServerRequest &request) {
+    mServer->route("/sync/fetch", [this, generation](const QHttpServerRequest &request) {
+        if (generation != mServer) return QHttpServerResponse(QHttpServerResponse::StatusCode::ServiceUnavailable);
         if (request.method() != QHttpServerRequest::Method::Post) {
             return QHttpServerResponse(QHttpServerResponse::StatusCode::MethodNotAllowed);
         }
@@ -141,7 +133,9 @@ void HttpServer::setupRoutes()
                                        QHttpServerResponse::StatusCode::BadRequest);
         }
 
+        mActivity.start();
         auto fetchResp = mSyncService->fetch(doc.object());
+        mActivity.start();
 
         if (fetchResp.httpStatus != 200) {
             // 按实际语义映射：400 → BadRequest，404 → NotFound，500 → InternalServerError
@@ -158,7 +152,8 @@ void HttpServer::setupRoutes()
     });
 
     // POST /sync/fetch-index
-    mServer->route("/sync/fetch-index", [this](const QHttpServerRequest &request) {
+    mServer->route("/sync/fetch-index", [this, generation](const QHttpServerRequest &request) {
+        if (generation != mServer) return QHttpServerResponse(QHttpServerResponse::StatusCode::ServiceUnavailable);
         if (request.method() != QHttpServerRequest::Method::Post) {
             return QHttpServerResponse(QHttpServerResponse::StatusCode::MethodNotAllowed);
         }
@@ -173,7 +168,9 @@ void HttpServer::setupRoutes()
                                        QHttpServerResponse::StatusCode::BadRequest);
         }
 
+        mActivity.start();
         auto indexResp = mSyncService->fetchIndex(doc.object());
+        mActivity.start();
 
         if (indexResp.httpStatus != 200) {
             // 按实际语义映射：400 → BadRequest，404 → NotFound，500 → InternalServerError
@@ -205,7 +202,7 @@ static bool isPrivateIPv4(const QHostAddress &address)
         || (ip & 0xffff0000U) == 0xc0a80000U;
 }
 
-QString HttpServer::getLocalIP() const
+QList<NetworkAddressCandidate> HttpServer::networkCandidates()
 {
     QList<NetworkAddressCandidate> candidates;
     const auto interfaces = QNetworkInterface::allInterfaces();
@@ -230,7 +227,7 @@ QString HttpServer::getLocalIP() const
                     || iface.type() == QNetworkInterface::Wifi;
                 const bool privateAddress = isPrivateIPv4(addr);
                 const int score = (privateAddress ? 100 : 0) + (physical ? 50 : 0);
-                candidates.append({addr.toString(), iface.name(), physical, privateAddress, false});
+                candidates.append({addr.toString(), iface.name(), physical, privateAddress, false, iface.humanReadableName()});
                 LogManager::instance()->debug(
                     QString("[HttpServer] IPv4 候选: %1, 接口=%2, score=%3")
                         .arg(addr.toString(), iface.humanReadableName()).arg(score));
@@ -238,17 +235,10 @@ QString HttpServer::getLocalIP() const
         }
     }
 
-    const QString selected = selectLanAddress(candidates);
-    if (selected != QStringLiteral("127.0.0.1")) {
-        LogManager::instance()->info(
-            QString("[HttpServer] 选择局域网 IPv4 地址: %1").arg(selected));
-        return selected;
-    }
-    LogManager::instance()->warn("[HttpServer] 未找到非隧道 IPv4 地址，二维码回退到 127.0.0.1");
-    return "127.0.0.1";
+    return candidates;
 }
 
 QString HttpServer::qrCodeUrl() const
 {
-    return QString("http://%1:%2").arg(getLocalIP()).arg(mPort);
+    return mAddress.isEmpty() ? QString{} : QStringLiteral("http://%1:%2").arg(mAddress).arg(mPort);
 }
