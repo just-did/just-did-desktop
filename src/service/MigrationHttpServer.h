@@ -2,6 +2,8 @@
 
 #include <QByteArray>
 #include <QDateTime>
+#include <QElapsedTimer>
+#include <QSet>
 #include <QHostAddress>
 #include <QJsonObject>
 #include <QObject>
@@ -50,6 +52,8 @@ public:
                QString *error = nullptr);
     quint16 port() const;
     void stop();
+    bool hasActiveRequests() const { return !m_activeRequests.isEmpty(); }
+    bool hasRecentTransferActivity() const;
 
     static bool generateIdentity(QSslConfiguration &out, QByteArray &fingerprintSha256, QString *error = nullptr);
 
@@ -65,4 +69,6 @@ private:
     QByteArray m_token;
     QDateTime m_expires;
     Handler m_handler;
+    QSet<QSslSocket *> m_activeRequests;
+    QElapsedTimer m_transferActivity;
 };

@@ -7,6 +7,9 @@ Item {
     id: root
     required property var controller
     property bool askingCancel: false
+    property bool choosingNetwork: false
+    property var networks: []
+    readonly property bool serviceRunning: !!controller && controller.serviceRunning
     readonly property bool migrationLocked: !!controller && controller.locked
     readonly property bool activationFailed: !!controller && controller.activationFailed
     readonly property string statusMessage: controller ? controller.message : ""
@@ -35,7 +38,7 @@ Item {
     }
 
     objectName: "migrationPopup"
-    function resetPage() { askingCancel = false }
+    function resetPage() { askingCancel = false; choosingNetwork = false }
 
     JournalPalette { id: theme }
 
@@ -79,7 +82,7 @@ Item {
 
             RowLayout {
                 Layout.fillWidth: true
-                visible: !root.migrationLocked && !root.busy && !root.committing
+                visible: !root.migrationLocked && !root.busy && !root.committing && !root.serviceRunning
                 JournalButton {
                     Layout.fillWidth: true
                     text: qsTr("导出到手机")
@@ -96,6 +99,66 @@ Item {
                 Layout.fillWidth: true
                 indeterminate: visible
                 visible: root.busy || (root.committing && !root.activationFailed)
+            }
+
+            ColumnLayout {
+                Layout.fillWidth: true
+                visible: root.awaitingPhone && !root.busy && !root.committing
+                spacing: 6
+
+                Label {
+                    font.family: theme.face
+                    Layout.fillWidth: true
+                    wrapMode: Text.Wrap
+                    textFormat: Text.PlainText
+                    text: (root.serviceRunning ? qsTr("迁移服务：运行中") : qsTr("迁移服务：已停止"))
+                        + (root.controller.networkLabel ? "  ·  " + root.controller.networkLabel : "")
+                    color: theme.muted
+                }
+                RowLayout {
+                    Layout.fillWidth: true
+                    JournalButton {
+                        objectName: "migrationSwitchNetwork"
+                        text: qsTr("切换网卡")
+                        onClicked: {
+                            root.choosingNetwork = root.controller.requestNetworkSelection()
+                            if (root.choosingNetwork)
+                                root.networks = root.controller.availableNetworks()
+                        }
+                    }
+                    JournalButton {
+                        objectName: "migrationToggleService"
+                        text: root.serviceRunning ? qsTr("停止服务") : qsTr("启动服务")
+                        onClicked: {
+                            root.choosingNetwork = false
+                            if (root.serviceRunning)
+                                root.controller.stopService()
+                            else
+                                root.controller.renewPairing()
+                        }
+                    }
+                }
+                RowLayout {
+                    Layout.fillWidth: true
+                    visible: root.choosingNetwork && !root.serviceRunning
+                    Basic.ComboBox {
+                        id: networkChoice
+                        objectName: "migrationNetworkChoice"
+                        Layout.fillWidth: true
+                        model: root.networks
+                        textRole: "label"
+                    }
+                    JournalButton {
+                        objectName: "migrationApplyNetwork"
+                        text: qsTr("使用这张网卡")
+                        enabled: networkChoice.currentIndex >= 0
+                        onClicked: {
+                            const nic = root.networks[networkChoice.currentIndex]
+                            if (nic && root.controller.selectNetwork(nic.interfaceName, nic.address))
+                                root.choosingNetwork = false
+                        }
+                    }
+                }
             }
 
             RowLayout {
@@ -167,8 +230,8 @@ Item {
                 Layout.fillWidth: true
                 visible: root.awaitingPhone || root.migrationLocked
                 JournalButton {
-                    visible: root.awaitingPhone
-                    text: root.phase === "COMPLETED" ? qsTr("显示回执二维码") : qsTr("重新显示二维码")
+                    visible: root.awaitingPhone && root.serviceRunning
+                    text: qsTr("刷新二维码")
                     onClicked: root.controller.renewPairing()
                 }
                 Item { Layout.fillWidth: true }

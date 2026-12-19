@@ -36,7 +36,7 @@ bool save(const QString &path, const QByteArray &body)
     file.setDirectWriteFallback(false);
     return file.open(QIODevice::WriteOnly) && file.write(body) == body.size() && file.commit();
 }
-QString lanAddress()
+QList<NetworkAddressCandidate> lanNetworks()
 {
     QList<NetworkAddressCandidate> candidates;
     for (const auto &iface : QNetworkInterface::allInterfaces()) {
@@ -49,10 +49,10 @@ QString lanAddress()
         for (const auto &entry : iface.addressEntries()) {
             const auto ip = entry.ip();
             if (ip.protocol() == QAbstractSocket::IPv4Protocol && ip.isPrivateUse() && !ip.isLoopback())
-                candidates.append({ip.toString(), iface.name(), true, true, tunnel});
+                candidates.append({ip.toString(), iface.name(), true, true, tunnel, iface.humanReadableName()});
         }
     }
-    return selectMigrationLanAddress(candidates);
+    return migrationLanCandidates(std::move(candidates));
 }
 struct JobResult {
     bool ok = false;
@@ -62,9 +62,12 @@ struct JobResult {
 };
 }
 MigrationSession::MigrationSession(MigrationStore &store, DataManager &data, DatabaseManager &db,
-                                   QrSink sink, QObject *parent)
-    : QObject(parent), mStore(store), mData(data), mDb(db), mQrSink(std::move(sink)), mTask(store.task())
+                                   QrSink sink, QObject *parent, NetworkSource networkSource)
+    : QObject(parent), mStore(store), mData(data), mDb(db), mQrSink(std::move(sink)),
+      mNetworkSource(std::move(networkSource)), mTask(store.task())
 {
+    mNetworkCheck.setInterval(2000);
+    connect(&mNetworkCheck, &QTimer::timeout, this, &MigrationSession::checkBoundNetwork);
     if (MigrationStore::localTask(mTask)) mTask = {};
     if (mTask.isEmpty()) mReceipt = mStore.lastImportReceipt();
     else {
@@ -130,7 +133,7 @@ void MigrationSession::startExport() { begin(true); }
 void MigrationSession::startImport() { begin(false); }
 void MigrationSession::begin(bool isExport)
 {
-    if (locked() || mWorker || mStore.hasPreparedCommit()) return;
+    if (locked() || mWorker || mStore.hasPreparedCommit() || serviceRunning()) return;
     const auto id = uuid();
     QJsonObject task{{"taskId", id}, {"role", isExport ? "export" : "import"},
                      {"state", isExport ? "EXPORTING" : "RECEIVING"}};
@@ -149,8 +152,8 @@ void MigrationSession::begin(bool isExport)
         else setNotice(QStringLiteral("无法保存迁移状态：") + err);
         return;
     }
-    mHttp.stop();
-    mQrImage.clear();
+    closeService();
+    mServicePaused = false;
     mRaw.clear();
     mVerified.clear();
     mManifest = {};
@@ -193,16 +196,121 @@ void MigrationSession::exportPackage()
     });
     mWorker->start();
 }
+QVariantList MigrationSession::availableNetworks() const
+{
+    if (mNetworkSource) return mNetworkSource();
+    QVariantList result;
+    for (const auto &candidate : lanNetworks()) {
+        const auto name = candidate.displayName.isEmpty() ? candidate.interfaceName : candidate.displayName;
+        result.append(QVariantMap{{"interfaceName", candidate.interfaceName}, {"address", candidate.address},
+                                  {"label", name + QStringLiteral(" · ") + candidate.address}});
+    }
+    return result;
+}
+
+bool MigrationSession::requestNetworkSelection()
+{
+    if (serviceRunning()) {
+        setNotice(QStringLiteral("请先停止迁移服务，再切换网卡。"));
+        return false;
+    }
+    if (mWorker || mStore.hasPreparedCommit()) return false;
+    if (availableNetworks().isEmpty()) {
+        setNotice(QStringLiteral("未找到可用的局域网网卡，请连接 Wi-Fi 或网线后重试。"));
+        return false;
+    }
+    return true;
+}
+
+bool MigrationSession::selectNetwork(const QString &interfaceName, const QString &address)
+{
+    if (!requestNetworkSelection()) return false;
+    for (const auto &value : availableNetworks()) {
+        const auto candidate = value.toMap();
+        if (candidate.value("interfaceName").toString() != interfaceName
+            || candidate.value("address").toString() != address) continue;
+        mSelectedInterface = interfaceName;
+        mSelectedAddress = address;
+        mSelectedLabel = candidate.value("label").toString();
+        setNotice(QStringLiteral("已选择网卡，请手动启动迁移服务。"));
+        return true;
+    }
+    setNotice(QStringLiteral("这张网卡的地址已变化，请重新选择。"));
+    return false;
+}
+
+bool MigrationSession::transferInProgress() const
+{
+    // Keep the gate closed between valid requests, not just while a socket
+    // is open. Completed handoffs need only drain the last response.
+    return mHttp.hasActiveRequests() || mWorker
+        || ((state() == "WAITING_PHONE" || state() == "RECEIVING") && mHttp.hasRecentTransferActivity());
+}
+
+void MigrationSession::closeService()
+{
+    mNetworkCheck.stop();
+    mHttp.stop();
+    mQrImage.clear();
+    mQrSink(QString());
+    mBoundInterface.clear();
+    mBoundAddress.clear();
+    mBoundLabel.clear();
+}
+
+void MigrationSession::stopService()
+{
+    if (!serviceRunning()) return;
+    if (transferInProgress()) {
+        setNotice(QStringLiteral("迁移传输仍在进行。请等传输结束；若已断开，请稍后再试。"));
+        return;
+    }
+    // Requests and UI actions are serialized on the owner thread.
+    mServicePaused = true;
+    closeService();
+    setNotice(QStringLiteral("迁移服务已停止，旧二维码已失效。可换网卡后手动启动。"));
+}
+
+void MigrationSession::checkBoundNetwork()
+{
+    if (!serviceRunning()) return;
+    for (const auto &value : availableNetworks()) {
+        const auto candidate = value.toMap();
+        if (candidate.value("interfaceName").toString() == mBoundInterface
+            && candidate.value("address").toString() == mBoundAddress) return;
+    }
+    mServicePaused = true;
+    closeService();
+    setNotice(QStringLiteral("当前网卡已断开或地址已变化，旧二维码已失效。请选择可用网卡，启动后重新扫码。"));
+}
+
 void MigrationSession::pairing()
 {
     using Role = Http::Role;
     const bool receiptOnly = mTask.isEmpty() && !mReceipt.isEmpty();
     if (!(receiptOnly || !mTask.isEmpty())) return;
     if (exporting() && mRaw.isEmpty()) return;
-    mHttp.stop();
-    mQrImage.clear();
-    const auto host = lanAddress();
-    if (host.isEmpty()) { setNotice(QStringLiteral("未找到局域网连接，连上 Wi-Fi 或网线后重试。")); return; }
+    if (mServicePaused) return;
+    closeService();
+    const auto options = availableNetworks();
+    QVariantMap endpoint;
+    if (mSelectedInterface.isEmpty()) {
+        if (!options.isEmpty()) endpoint = options.first().toMap();
+    } else {
+        for (const auto &value : options) {
+            const auto candidate = value.toMap();
+            if (candidate.value("interfaceName").toString() == mSelectedInterface
+                && candidate.value("address").toString() == mSelectedAddress) {
+                endpoint = candidate;
+                break;
+            }
+        }
+    }
+    const auto host = endpoint.value("address").toString();
+    if (host.isEmpty()) {
+        setNotice(QStringLiteral("未找到可用的局域网地址。请连接 Wi-Fi 或网线，再选择网卡并启动。"));
+        return;
+    }
     QSslConfiguration tls;
     QByteArray fingerprint;
     QString error;
@@ -217,6 +325,10 @@ void MigrationSession::pairing()
                      [this](const Request &r) { return dispatch(r); }, &error)) {
         setNotice(QStringLiteral("无法监听局域网：") + error); return;
     }
+    mBoundInterface = endpoint.value("interfaceName").toString();
+    mBoundAddress = host;
+    mBoundLabel = endpoint.value("label").toString();
+    mNetworkCheck.start();
     QUrl uri;
     uri.setScheme("https");
     uri.setHost(host);
@@ -233,6 +345,11 @@ void MigrationSession::pairing()
 void MigrationSession::renewPairing()
 {
     if (mWorker || mStore.hasPreparedCommit()) return;
+    if (serviceRunning() && transferInProgress()) {
+        setNotice(QStringLiteral("迁移传输仍在进行，请等传输结束后再刷新二维码。"));
+        return;
+    }
+    mServicePaused = false;
     if (exporting() && mRaw.isEmpty()) {
         if (loadManifest()) { pairing(); return; }
         if (!QFileInfo::exists(parts())) exportPackage();
@@ -248,10 +365,9 @@ void MigrationSession::cancel()
     const auto abandoned = jobId();
     const auto onlyExport = exporting();
     if (!mStore.clearTask(&error)) { setNotice(error); return; }
-    mHttp.stop();
+    closeService();
+    mServicePaused = false;
     const bool cleaned = mStore.discardTemporary(abandoned, !onlyExport);
-    mQrSink(QString());
-    mQrImage.clear();
     mTask = {};
     mRaw.clear();
     mVerified.clear();
@@ -455,7 +571,7 @@ void MigrationSession::activatePreparedImport()
     // Stay on the owner thread with migration writes locked. No ordinary SQL
     // query runs concurrently, and the migration worker is already finished.
     // Opening the candidate must succeed before the journal/receipt is committed.
-    mHttp.stop();
+    closeService();
     const bool activated = !candidate.isEmpty() && mData.activateMigrationRoot(candidate, [&] {
         if (mStore.hasPreparedCommit() && !mStore.completePreparedCommit(&error))
             return false;
@@ -510,8 +626,7 @@ void MigrationSession::confirmImport()
         return;
     }
     mTask["state"] = "COMMITTING";
-    mQrImage.clear();
-    mHttp.stop();
+    closeService();
     setNotice(QStringLiteral("正在启用合并后的数据…"));
     QTimer::singleShot(0, this, &MigrationSession::activatePreparedImport);
 }

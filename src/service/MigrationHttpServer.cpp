@@ -294,12 +294,20 @@ bool MigrationHttpServer::start(const QSslConfiguration &configuration, const QH
 
 quint16 MigrationHttpServer::port() const { return m_server ? m_server->serverPort() : 0; }
 
+bool MigrationHttpServer::hasRecentTransferActivity() const
+{
+    // A migration spans several HTTPS requests. Do not stop between parts.
+    return m_transferActivity.isValid() && m_transferActivity.elapsed() < TransferTimeoutMs;
+}
+
 void MigrationHttpServer::stop()
 {
     auto *server = std::exchange(m_server, nullptr);
     m_handler = {};
     m_token.clear();
     m_taskId.clear();
+    m_activeRequests.clear();
+    m_transferActivity.invalidate();
     if (!server)
         return;
     server->close();
@@ -320,6 +328,9 @@ void MigrationHttpServer::accept(QSslSocket *socket)
     socket->setReadBufferSize(64 * 1024);
     auto state = std::make_shared<Connection>();
     const auto generation = QPointer<QSslServer>(m_server);
+    connect(socket, &QSslSocket::disconnected, this, [this, socket, generation] {
+        if (generation && generation == m_server) m_activeRequests.remove(socket);
+    });
     connect(socket, &QSslSocket::disconnected, socket, &QObject::deleteLater);
     QTimer::singleShot(TransferTimeoutMs, socket, [socket] {
         socket->abort();
@@ -412,6 +423,9 @@ void MigrationHttpServer::accept(QSslSocket *socket)
                 reply(error(417, "INVALID_EXPECTATION"));
                 return;
             }
+            m_activeRequests.insert(socket);
+            if (route->route != Route::ImportStatus)
+                m_transferActivity.start();
             state->wanted = *length;
             state->request.body = state->head.mid(separator + 4);
             state->head.clear();
@@ -435,6 +449,8 @@ void MigrationHttpServer::accept(QSslSocket *socket)
         const auto handler = m_handler;
         state->replied = true;
         const auto response = handler ? handler(state->request) : error(503, "TEMPORARILY_UNAVAILABLE", true);
+        if (generation && generation == m_server && state->request.route != Route::ImportStatus)
+            m_transferActivity.start();
         if (generation && generation == m_server)
             writeResponse(socket, response);
     };
