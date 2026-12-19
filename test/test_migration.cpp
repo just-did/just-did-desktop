@@ -108,6 +108,14 @@ int main(int argc, char **argv)
         FileManager sourceFiles(a);
         DataManager sourceData(&sourceFiles, &sourceDb);
         LocalBackup exporter(sourceStore, sourceData, sourceDb);
+        const auto proposed = exporter.suggestedExportFile(QUrl::fromLocalFile(fixture.path()));
+        CHECK(proposed.isLocalFile() && QFileInfo(proposed.toLocalFile()).fileName().startsWith("JustDid-Backup-"));
+        CHECK(QFileInfo(proposed.toLocalFile()).suffix() == "zip");
+        CHECK(QFileInfo(proposed.toLocalFile()).absolutePath() == fixture.path());
+        QFile occupying(proposed.toLocalFile());
+        CHECK(occupying.open(QIODevice::WriteOnly));
+        occupying.close();
+        CHECK(exporter.suggestedExportFile(QUrl::fromLocalFile(fixture.path())) != proposed);
         const auto backup = fixture.filePath("justdid-backup.zip");
         exporter.exportTo(QUrl::fromLocalFile(backup));
         CHECK(exporter.locked());

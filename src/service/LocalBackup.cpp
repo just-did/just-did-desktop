@@ -15,6 +15,7 @@
 #include <QJsonDocument>
 #include <QJsonObject>
 #include <QSaveFile>
+#include <QStandardPaths>
 #include <QTemporaryDir>
 #include <QThread>
 #include <QTimer>
@@ -192,6 +193,23 @@ bool LocalBackup::release(bool discardCandidate)
     mId.clear(); mHash.clear();
     mData.writeGate().restore(false);
     return true;
+}
+QUrl LocalBackup::suggestedExportFile(const QUrl &folder) const
+{
+    const QFileInfo requested(folder.toLocalFile());
+    QString directory = folder.isLocalFile() && requested.isDir()
+        ? requested.absoluteFilePath() : QStandardPaths::writableLocation(QStandardPaths::DocumentsLocation);
+    if (!QFileInfo(directory).isDir()) directory = QDir::homePath();
+    const auto base = QStringLiteral("JustDid-Backup-")
+        + QDateTime::currentDateTime().toString(QStringLiteral("yyyy-MM-dd_HH-mm"));
+    for (int i = 1; i <= 100; ++i) {
+        const auto suffix = i == 1 ? QString() : QStringLiteral("-%1").arg(i);
+        const QFileInfo candidate(pathAt(directory, base + suffix + QStringLiteral(".zip")));
+        if (!candidate.exists() && !candidate.isSymLink())
+            return QUrl::fromLocalFile(candidate.absoluteFilePath());
+    }
+    return QUrl::fromLocalFile(pathAt(directory, base + '-'
+        + QUuid::createUuid().toString(QUuid::WithoutBraces) + ".zip"));
 }
 void LocalBackup::exportTo(const QUrl &file) { start(file, false); }
 void LocalBackup::previewImport(const QUrl &file) { start(file, true); }

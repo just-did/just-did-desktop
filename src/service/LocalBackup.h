@@ -25,6 +25,7 @@ public:
     QString phase() const { return mPhase; }
     QString message() const { return mMessage; }
     QVariantMap summary() const { return mSummary; }
+    Q_INVOKABLE QUrl suggestedExportFile(const QUrl &folder) const;
     Q_INVOKABLE void exportTo(const QUrl &file);
     Q_INVOKABLE void previewImport(const QUrl &file);
     Q_INVOKABLE void confirmImport();

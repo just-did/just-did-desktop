@@ -47,7 +47,10 @@ ScrollView {
             JournalButton {
                 objectName: "exportBackupButton"
                 text: qsTr("导出备份")
-                onClicked: saveDialog.open()
+                onClicked: {
+                    saveDialog.selectedFile = root.controller.suggestedExportFile(saveDialog.currentFolder)
+                    saveDialog.open()
+                }
             }
             JournalButton {
                 objectName: "importBackupButton"

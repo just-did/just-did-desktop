@@ -10,6 +10,7 @@ Basic.Popup {
     property var migrationController
     property var backupController
     readonly property bool backupLocked: !!backupController && backupController.locked
+    readonly property bool scanLocked: migrationLocked && !backupLocked
     readonly property bool migrationLocked: !!migrationController && migrationController.locked
     property string notice: ""
     property string preferredAction: "migration"
@@ -29,6 +30,8 @@ Basic.Popup {
     function focusPage() {
         if (activePage !== "overview")
             backButton.forceActiveFocus(Qt.OtherFocusReason)
+        else if (preferredAction === "backup" || backupLocked)
+            backupButton.forceActiveFocus(Qt.OtherFocusReason)
         else if (preferredAction === "storage" && storageButton.enabled)
             storageButton.forceActiveFocus(Qt.OtherFocusReason)
         else
@@ -138,9 +141,9 @@ Basic.Popup {
                             Label {
                                 Layout.fillWidth: true
                                 wrapMode: Text.Wrap
-                                text: root.migrationLocked ? qsTr("迁移任务进行中，可返回继续。")
+                                text: root.scanLocked ? qsTr("迁移任务进行中，可返回继续。")
                                     : qsTr("通过手机在两台电脑之间迁移日记。")
-                                color: root.migrationLocked ? theme.warning : theme.muted
+                                color: root.scanLocked ? theme.warning : theme.muted
                                 font.family: theme.face
                                 font.pixelSize: 12
                             }
@@ -150,8 +153,8 @@ Basic.Popup {
                             id: migrationButton
                             enabled: !root.backupLocked
                             objectName: "settingsMigrationButton"
-                            text: root.migrationLocked ? qsTr("继续") : qsTr("打开")
-                            Accessible.name: root.migrationLocked ? qsTr("继续数据迁移") : qsTr("打开数据迁移")
+                            text: root.scanLocked ? qsTr("继续") : qsTr("打开")
+                            Accessible.name: root.scanLocked ? qsTr("继续数据迁移") : qsTr("打开数据迁移")
                             onClicked: root.migrationRequested()
                         }
                     }
@@ -202,11 +205,48 @@ Basic.Popup {
                     }
                 }
 
-                JournalButton {
-                    objectName: "settingsBackupButton"
+                Rectangle {
                     Layout.fillWidth: true
-                    text: qsTr("备份与导入")
-                    onClicked: root.backupRequested()
+                    implicitHeight: backupRow.implicitHeight + 18
+                    radius: 8
+                    color: theme.tint
+                    border.color: theme.rule
+
+                    RowLayout {
+                        id: backupRow
+                        anchors.fill: parent
+                        anchors.margins: 9
+                        spacing: 10
+
+                        ColumnLayout {
+                            Layout.fillWidth: true
+                            spacing: 3
+                            Label {
+                                Layout.fillWidth: true
+                                text: qsTr("备份与导入")
+                                color: theme.ink
+                                font.family: theme.face
+                                font.pixelSize: 14
+                                font.weight: Font.DemiBold
+                            }
+                            Label {
+                                Layout.fillWidth: true
+                                wrapMode: Text.Wrap
+                                text: root.backupLocked ? qsTr("备份或导入正在进行，可返回继续操作。")
+                                    : qsTr("将日报保存为 ZIP，或从备份合并日报。")
+                                color: root.backupLocked ? theme.warning : theme.muted
+                                font.family: theme.face
+                                font.pixelSize: 12
+                            }
+                        }
+                        JournalButton {
+                            id: backupButton
+                            objectName: "settingsBackupButton"
+                            text: root.backupLocked ? qsTr("继续") : qsTr("打开")
+                            Accessible.name: root.backupLocked ? qsTr("继续备份与导入") : qsTr("打开备份与导入")
+                            onClicked: root.backupRequested()
+                        }
+                    }
                 }
                 Label {
                     objectName: "settingsNotice"
