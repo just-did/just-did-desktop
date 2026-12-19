@@ -24,6 +24,7 @@ constexpr int BufferBytes = 64 * 1024;
 constexpr qint64 ReserveBytes = 16 * 1024 * 1024;
 const QString IndexPath = QStringLiteral("metadata/index.json");
 const QString LedgerPath = QStringLiteral("metadata/completed-batches.json");
+const QString BackupPath = QStringLiteral("metadata/justdid-backup.json");
 
 bool fail(QString *error, const char *code)
 {
@@ -112,8 +113,8 @@ bool writeEntry(void *writer, const QString &root, const QString &name, qint64 &
 
 } // namespace
 
-bool SnapshotArchive::write(const QString &snapshotRoot, const QString &archivePath, Inventory &out,
-                  QString *error)
+static bool writeSnapshotArchive(const QString &snapshotRoot, const QString &archivePath,
+                                 SnapshotArchive::Inventory &out, bool backup, QString *error)
 {
     const QFileInfo destination(archivePath);
     const QFileInfo parent(destination.absolutePath());
@@ -130,6 +131,7 @@ bool SnapshotArchive::write(const QString &snapshotRoot, const QString &archiveP
         return fail(error, "INVALID_SNAPSHOT");
 
     QStringList names{IndexPath, LedgerPath};
+    if (backup) names.append(BackupPath);
     if (data.isDir()) {
         QDirIterator it(data.absoluteFilePath(), QDir::AllEntries | QDir::NoDotAndDotDot |
                                                     QDir::Hidden | QDir::System,
@@ -179,15 +181,18 @@ bool SnapshotArchive::write(const QString &snapshotRoot, const QString &archiveP
     return true;
 }
 
-bool SnapshotArchive::extract(const QString &archive, const QString &staging, const Inventory &manifest, QString *error)
+static bool extractSnapshotArchive(const QString &archive, const QString &staging,
+                                   const SnapshotArchive::Inventory *expected, bool backup,
+                                   SnapshotArchive::Inventory *actual, QString *error)
 {
     const QFileInfo source(archive), destination(staging);
     if (!source.isFile() || isLink(source) || source.size() <= 0 || source.size() > MaxArchiveBytes ||
         !destination.isDir() || isLink(destination) ||
         !QDir(staging).entryList(QDir::AllEntries | QDir::NoDotAndDotDot | QDir::Hidden | QDir::System).isEmpty())
         return fail(error, "INVALID_PACKAGE_DESTINATION");
-    if (manifest.fileCount < 2 || manifest.fileCount > MaxFiles || manifest.unpackedBytes < 0 ||
-        manifest.unpackedBytes > MaxUnpackedBytes)
+    const auto limit = expected ? *expected : SnapshotArchive::Inventory{MaxUnpackedBytes, MaxFiles};
+    if (limit.fileCount < 2 || limit.fileCount > MaxFiles || limit.unpackedBytes < 0 ||
+        limit.unpackedBytes > MaxUnpackedBytes)
         return fail(error, "ARCHIVE_INVALID");
     Reader reader;
     if (!reader.handle ||
@@ -211,13 +216,17 @@ bool SnapshotArchive::extract(const QString &archive, const QString &staging, co
              entry->compression_method != MZ_COMPRESS_METHOD_DEFLATE) ||
             entry->uncompressed_size < 0 ||
             entry->uncompressed_size > MaxEntryBytes ||
-            entry->uncompressed_size > manifest.unpackedBytes - total)
+            entry->uncompressed_size > limit.unpackedBytes - total)
             return fail(error, "ARCHIVE_INVALID");
 
         const QByteArrayView raw(entry->filename, entry->filename_size);
         const QString name = QString::fromLatin1(raw);
-        if (!validEntry(name) || seen.contains(name) || seen.size() >= manifest.fileCount)
+        if ((!validEntry(name) && !(backup && name == BackupPath)) ||
+            seen.contains(name) || seen.size() >= limit.fileCount ||
+            (name == BackupPath && entry->uncompressed_size > 4096))
             return fail(error, "ARCHIVE_INVALID");
+        if (backup && !hasRoom(staging, entry->uncompressed_size))
+            return fail(error, "INSUFFICIENT_STORAGE");
 
         const QString target = QDir(staging).filePath(name);
         if (!QDir().mkpath(QFileInfo(target).absolutePath()))
@@ -252,8 +261,35 @@ bool SnapshotArchive::extract(const QString &archive, const QString &staging, co
         state = mz_zip_reader_goto_next_entry(reader.handle);
     }
     const bool closed = mz_zip_reader_close(reader.handle) == MZ_OK;
-    if (!closed || state != MZ_END_OF_LIST || total != manifest.unpackedBytes ||
-        seen.size() != manifest.fileCount || !seen.contains(IndexPath) || !seen.contains(LedgerPath))
+    if (!closed || state != MZ_END_OF_LIST ||
+        (expected && (total != expected->unpackedBytes || seen.size() != expected->fileCount)) ||
+        !seen.contains(IndexPath) || !seen.contains(LedgerPath) ||
+        (backup && !seen.contains(BackupPath)))
         return fail(error, "ARCHIVE_INVALID");
+    if (actual) *actual = {total, static_cast<int>(seen.size())};
     return true;
+}
+
+bool SnapshotArchive::write(const QString &snapshotRoot, const QString &archivePath,
+                            Inventory &out, QString *error)
+{
+    return writeSnapshotArchive(snapshotRoot, archivePath, out, false, error);
+}
+
+bool SnapshotArchive::extract(const QString &archive, const QString &staging,
+                              const Inventory &inventory, QString *error)
+{
+    return extractSnapshotArchive(archive, staging, &inventory, false, nullptr, error);
+}
+
+bool SnapshotArchive::writeBackup(const QString &snapshotRoot, const QString &archivePath,
+                                  Inventory &out, QString *error)
+{
+    return writeSnapshotArchive(snapshotRoot, archivePath, out, true, error);
+}
+
+bool SnapshotArchive::extractBackup(const QString &archive, const QString &staging,
+                                    Inventory &out, QString *error)
+{
+    return extractSnapshotArchive(archive, staging, nullptr, true, &out, error);
 }

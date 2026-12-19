@@ -7,7 +7,10 @@
 #include "service/MigrationPackage.h"
 #include "core/TransferData.h"
 #include "service/SnapshotArchive.h"
+#include "service/LocalBackup.h"
 #include <QCoreApplication>
+#include <QElapsedTimer>
+#include <QThread>
 #include <QDir>
 #include <QFile>
 #include <QFileInfo>
@@ -17,6 +20,17 @@
 #include <cstdio>
 
 #define CHECK(expr) do { if (!(expr)) { std::fprintf(stderr, "line %d: %s\n", __LINE__, #expr); return 1; } } while(false)
+
+static bool waitLocal(LocalBackup &backup)
+{
+    QElapsedTimer time; time.start();
+    while (backup.busy() && time.elapsed() < 15000) {
+        QCoreApplication::processEvents(); QThread::msleep(5);
+    }
+    if (backup.phase() == "error" || backup.phase() == "blocked")
+        std::fprintf(stderr, "backup status: %s\n", backup.message().toUtf8().constData());
+    return !backup.busy();
+}
 
 int main(int argc, char **argv)
 {
@@ -85,6 +99,92 @@ int main(int argc, char **argv)
         CHECK(localFile.open(QIODevice::ReadOnly) && qrFile.open(QIODevice::ReadOnly));
         CHECK(localFile.readAll() == qrFile.readAll());
     }
+    // Exercise the local service through the same entry points as the UI.
+    {
+        MigrationStore sourceStore;
+        CHECK(sourceStore.open(a, &error));
+        DatabaseManager sourceDb;
+        CHECK(sourceDb.open(QDir(a).filePath("just_do.db")));
+        FileManager sourceFiles(a);
+        DataManager sourceData(&sourceFiles, &sourceDb);
+        LocalBackup exporter(sourceStore, sourceData, sourceDb);
+        const auto proposed = exporter.suggestedExportFile(QUrl::fromLocalFile(fixture.path()));
+        CHECK(proposed.isLocalFile() && QFileInfo(proposed.toLocalFile()).fileName().startsWith("JustDid-Backup-"));
+        CHECK(QFileInfo(proposed.toLocalFile()).suffix() == "zip");
+        CHECK(QFileInfo(proposed.toLocalFile()).absolutePath() == fixture.path());
+        QFile occupying(proposed.toLocalFile());
+        CHECK(occupying.open(QIODevice::WriteOnly));
+        occupying.close();
+        CHECK(exporter.suggestedExportFile(QUrl::fromLocalFile(fixture.path())) != proposed);
+        const auto backup = fixture.filePath("justdid-backup.zip");
+        exporter.exportTo(QUrl::fromLocalFile(backup));
+        CHECK(exporter.locked());
+        CHECK(sourceData.addRecord(date.year(), date.month(), date.day(), "08:11", "blocked") == ErrorCode::MigrationInProgress);
+        CHECK(waitLocal(exporter) && exporter.phase() == "exported" && !exporter.locked());
+        CHECK(QFileInfo::exists(backup) && exporter.summary().value("days").toInt() == 1);
+
+        const auto target = fixture.filePath("local-target");
+        CHECK(QDir().mkpath(target));
+        MigrationStore store;
+        CHECK(store.open(target, &error));
+        DatabaseManager db;
+        CHECK(db.open(QDir(target).filePath("just_do.db")));
+        FileManager files(target);
+        DataManager data(&files, &db);
+        CHECK(data.addRecord(date.year(), date.month(), date.day(), "08:10", "existing") == ErrorCode::Success);
+        LocalBackup importer(store, data, db);
+        importer.previewImport(QUrl::fromLocalFile(localZip)); // QR ZIP has no local marker.
+        CHECK(waitLocal(importer) && importer.phase() == "error" && !importer.locked());
+        importer.previewImport(QUrl::fromLocalFile(backup));
+        CHECK(waitLocal(importer) && importer.phase() == "preview" && importer.locked());
+        CHECK(importer.summary().value("existing").toInt() == 1);
+        CHECK(importer.summary().value("added").toInt() == 1);
+        CHECK(!data.clearDate(date.year(), date.month(), date.day()));
+        importer.cancel();
+        CHECK(!importer.locked() && store.activeRoot() == target);
+        importer.previewImport(QUrl::fromLocalFile(backup));
+        CHECK(waitLocal(importer) && importer.phase() == "preview");
+        importer.confirmImport();
+        CHECK(waitLocal(importer) && importer.phase() == "imported" && !importer.locked());
+        CHECK(store.activeRoot() != target && store.lastImportReceipt(&error).isEmpty() && error.isEmpty());
+        CHECK(FileManager(target).readDailyFile(date.year(), date.month(), date.day()).size() == 1);
+        CHECK(data.getDailyRecords(date.year(), date.month(), date.day()).size() == 2);
+        importer.previewImport(QUrl::fromLocalFile(backup));
+        CHECK(waitLocal(importer) && importer.phase() == "error" && !importer.locked());
+        CHECK(data.getDailyRecords(date.year(), date.month(), date.day()).size() == 2);
+    }
+    {
+        const auto target = fixture.filePath("local-target");
+        MigrationStore store;
+        CHECK(store.open(target, &error));
+        CHECK(store.activeRoot() != target && !store.isLocked());
+        CHECK(FileManager(store.activeRoot()).readDailyFile(date.year(), date.month(), date.day()).size() == 2);
+    }
+
+    {
+        const auto root = fixture.filePath("recovery-local-target");
+        CHECK(QDir().mkpath(root));
+        DatabaseManager db;
+        CHECK(db.open(QDir(root).filePath("just_do.db")));
+        db.close();
+        const auto id = QUuid::createUuid().toString(QUuid::WithoutBraces);
+        const QString identity(64, 'a');
+        {
+            MigrationStore store;
+            CHECK(store.open(root, &error));
+            CHECK(store.saveTask({{"taskId", id}, {"role", "local-import"}, {"state", "VERIFYING"}}, &error));
+            CHECK(TransferData::buildCandidate(root, snapshot, store.candidateRoot(id), nullptr, &error));
+            CHECK(store.prepareLocalCommit(id, identity, &error));
+            CHECK(store.activeRoot() == root && store.isLocked());
+        }
+        MigrationStore restarted;
+        CHECK(restarted.open(root, &error));
+        CHECK(restarted.activeRoot() == restarted.candidateRoot(id) && !restarted.isLocked());
+        CHECK(restarted.hasImportedBackup(identity, &error) && error.isEmpty());
+        CHECK(!restarted.hasImportedBackup(QString(64, 'b'), &error) && error.isEmpty());
+        CHECK(restarted.lastImportReceipt(&error).isEmpty() && error.isEmpty());
+    }
+
     TransferData::Counts localCounts;
     const auto localCandidate = fixture.filePath("local-candidate");
     CHECK(TransferData::buildCandidate(b, localStaging, localCandidate, &localCounts, &error));

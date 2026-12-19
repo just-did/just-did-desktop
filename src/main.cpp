@@ -12,6 +12,7 @@
 #include "core/AppCore.h"
 #include "core/DataManager.h"
 #include "service/ReportService.h"
+#include "service/LocalBackup.h"
 #include "service/SyncService.h"
 #include "service/HttpServer.h"
 #include "service/MigrationSession.h"
@@ -76,17 +77,23 @@ int main(int argc, char *argv[])
     engine.addImageProvider("qrcode", qrProvider);
     auto *migrationProvider = new QRCodeProvider();
     engine.addImageProvider("migrationqr", migrationProvider);
+    LocalBackup backupVM(appCore->migrationStore(), *appCore->dataManager(),
+                         *appCore->databaseManager());
+    engine.rootContext()->setContextProperty("backupVM", &backupVM);
     MigrationSession migrationVM(appCore->migrationStore(), *appCore->dataManager(),
                                  *appCore->databaseManager(),
                                  [migrationProvider](const QString &data) { migrationProvider->setUrl(data); });
     engine.rootContext()->setContextProperty("migrationVM", &migrationVM);
-    QObject::connect(&migrationVM, &MigrationSession::dataRootChanged, &app, [&]() {
+    auto refreshDataViews = [&]() {
         calendarVM.loadMonth(calendarVM.currentYear(), calendarVM.currentMonth());
         timelineVM.selectDate(timelineVM.selectedYear(), timelineVM.selectedMonth(),
                               timelineVM.selectedDay());
         storageVM.refreshStats();
         storageCleanupVM.resetAfterDataRootChanged();
-    });
+    };
+    QObject::connect(&migrationVM, &MigrationSession::dataRootChanged, &app, refreshDataViews);
+    QObject::connect(&backupVM, &LocalBackup::dataRootChanged, &app, refreshDataViews);
+    QObject::connect(&backupVM, &LocalBackup::changed, &migrationVM, &MigrationSession::changed);
 
     // Find QML directory relative to executable
     QString qmlDir = QCoreApplication::applicationDirPath() + "/qml";

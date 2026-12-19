@@ -23,4 +23,10 @@ bool write(const QString &snapshotRoot, const QString &archivePath, Inventory &o
 bool extract(const QString &archive, const QString &staging, const Inventory &inventory,
              QString *error = nullptr);
 
+// Local backups share the snapshot payload but require a distinct format marker.
+bool writeBackup(const QString &snapshotRoot, const QString &archivePath, Inventory &out,
+                 QString *error = nullptr);
+bool extractBackup(const QString &archive, const QString &staging, Inventory &out,
+                   QString *error = nullptr);
+
 } // namespace SnapshotArchive

@@ -62,6 +62,7 @@ MigrationSession::MigrationSession(MigrationStore &store, DataManager &data, Dat
                                    QrSink sink, QObject *parent)
     : QObject(parent), mStore(store), mData(data), mDb(db), mQrSink(std::move(sink)), mTask(store.task())
 {
+    if (MigrationStore::localTask(mTask)) mTask = {};
     if (mTask.isEmpty()) mReceipt = mStore.lastImportReceipt();
     else {
         loadManifest();

@@ -17,6 +17,8 @@ Rectangle {
     }
 
     function storageUnavailableReason() {
+        if (backupVM && backupVM.locked)
+            return qsTr("备份或导入进行中，暂不能写入")
         if (root.migrationLocked)
             return qsTr("迁移期间暂不能清理日记")
         return storageCleanupVM.requestOpen(connectionVM.started)
@@ -486,6 +488,8 @@ Rectangle {
     SettingsView {
         id: settingsPopup
         migrationController: migrationVM
+        backupController: backupVM
+        onBackupRequested: root.openSettingsChild("backup")
         onMigrationRequested: root.openSettingsChild("migration")
         onStorageRequested: root.openSettingsChild("storage")
     }
