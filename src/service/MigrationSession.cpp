@@ -11,6 +11,7 @@
 #include <QJsonArray>
 #include <QJsonDocument>
 #include <QNetworkInterface>
+#include "NetworkAddressSelector.h"
 #include <QRandomGenerator>
 #include <QSaveFile>
 #include <QStorageInfo>
@@ -37,19 +38,21 @@ bool save(const QString &path, const QByteArray &body)
 }
 QString lanAddress()
 {
-    for (const auto &i : QNetworkInterface::allInterfaces()) {
-        const auto flags = i.flags();
+    QList<NetworkAddressCandidate> candidates;
+    for (const auto &iface : QNetworkInterface::allInterfaces()) {
+        const auto flags = iface.flags();
         if (!flags.testFlag(QNetworkInterface::IsUp) || !flags.testFlag(QNetworkInterface::IsRunning)
             || flags.testFlag(QNetworkInterface::IsLoopBack)
-            || (i.type() != QNetworkInterface::Ethernet && i.type() != QNetworkInterface::Wifi))
+            || (iface.type() != QNetworkInterface::Ethernet && iface.type() != QNetworkInterface::Wifi))
             continue;
-        for (const auto &entry : i.addressEntries()) {
+        const bool tunnel = isVirtualLanAdapterName(iface.humanReadableName(), iface.name());
+        for (const auto &entry : iface.addressEntries()) {
             const auto ip = entry.ip();
-            if (ip.protocol() == QAbstractSocket::IPv4Protocol && ip.isPrivateUse()
-                && !ip.isLoopback()) return ip.toString();
+            if (ip.protocol() == QAbstractSocket::IPv4Protocol && ip.isPrivateUse() && !ip.isLoopback())
+                candidates.append({ip.toString(), iface.name(), true, true, tunnel});
         }
     }
-    return {};
+    return selectMigrationLanAddress(candidates);
 }
 struct JobResult {
     bool ok = false;

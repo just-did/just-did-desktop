@@ -192,20 +192,7 @@ void HttpServer::setupRoutes()
 
 static bool isTunnelAdapter(const QNetworkInterface &iface)
 {
-    static const QStringList keywords = {
-        "VMware", "VirtualBox", "Hyper-V", "vEthernet",
-        "Docker", "WSL", "Virtual", "TAP", "Tunnel", "VPN",
-        "TUN", "Wintun", "WireGuard", "Mihomo", "Clash", "sing-box",
-        "ZeroTier", "Tailscale", "Bluetooth", "Loopback"
-    };
-    const QString hrName = iface.humanReadableName();
-    const QString name = iface.name();
-    for (const auto &kw : keywords) {
-        if (hrName.contains(kw, Qt::CaseInsensitive) ||
-            name.contains(kw, Qt::CaseInsensitive)) {
-            return true;
-        }
-    }
+    if (isVirtualLanAdapterName(iface.humanReadableName(), iface.name())) return true;
     return iface.type() == QNetworkInterface::Virtual
         || iface.type() == QNetworkInterface::Loopback;
 }
