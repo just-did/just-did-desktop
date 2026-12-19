@@ -6,7 +6,7 @@ add_library(justdid_core STATIC
     FileManager.cpp
     DataManager.cpp
     MigrationStore.cpp
-    MigrationData.cpp
+    TransferData.cpp
 )
 
 target_link_libraries(justdid_core PUBLIC

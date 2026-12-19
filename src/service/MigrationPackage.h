@@ -1,5 +1,7 @@
 #pragma once
 
+#include "SnapshotArchive.h"
+
 #include <QByteArray>
 #include <QDateTime>
 #include <QList>
@@ -8,10 +10,10 @@
 class MigrationPackage final {
 public:
     static constexpr qint64 PartBytes = 8 * 1024 * 1024;
-    static constexpr qint64 MaxArchiveBytes = 2LL * 1024 * 1024 * 1024;
-    static constexpr qint64 MaxUnpackedBytes = 2LL * 1024 * 1024 * 1024;
-    static constexpr qint64 MaxEntryBytes = 128LL * 1024 * 1024;
-    static constexpr int MaxFiles = 40000;
+    static constexpr qint64 MaxArchiveBytes = SnapshotArchive::MaxArchiveBytes;
+    static constexpr qint64 MaxUnpackedBytes = SnapshotArchive::MaxUnpackedBytes;
+    static constexpr qint64 MaxEntryBytes = SnapshotArchive::MaxEntryBytes;
+    static constexpr int MaxFiles = SnapshotArchive::MaxFiles;
     static constexpr int MaxManifestBytes = 128 * 1024;
 
     struct Part {
