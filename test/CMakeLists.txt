@@ -1,3 +1,21 @@
+add_executable(justdid_access_tests test_access.cpp)
+target_link_libraries(justdid_access_tests PRIVATE justdid_ui)
+target_include_directories(justdid_access_tests PRIVATE ${CMAKE_SOURCE_DIR}/src)
+add_test(NAME justdid_access_tests COMMAND justdid_access_tests)
+
+# Explicit, non-shipping executable for acceptance on a machine with personal diaries.
+# It uses its own data/policy paths; no test override exists in JustDid.exe.
+if(WIN32)
+    find_package(Qt6 REQUIRED COMPONENTS Test)
+    add_executable(JustDidAccessPreview EXCLUDE_FROM_ALL WIN32 ../src/main.cpp ../src/app.rc ../src/resources.qrc)
+    target_compile_definitions(JustDidAccessPreview PRIVATE JUSTDID_ISOLATED_ACCESS_TEST)
+    target_link_libraries(JustDidAccessPreview PRIVATE justdid_ui Qt6::Test)
+    target_include_directories(JustDidAccessPreview PRIVATE ${CMAKE_SOURCE_DIR}/src)
+    set_target_properties(JustDidAccessPreview PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/access-preview")
+    add_custom_command(TARGET JustDidAccessPreview POST_BUILD COMMAND ${CMAKE_COMMAND} -E copy_directory
+        "${CMAKE_SOURCE_DIR}/src/ui/qml" "$<TARGET_FILE_DIR:JustDidAccessPreview>/qml")
+endif()
+
 add_executable(justdid_core_tests
     test_core.cpp
 )

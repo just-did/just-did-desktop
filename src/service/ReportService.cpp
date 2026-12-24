@@ -18,22 +18,30 @@ ReportService::ReportService(DataManager *dataMgr)
 
 ErrorCode ReportService::addRecord(int year, int month, int day, const QString &content)
 {
+    if (!localAccessAllowed()) return ErrorCode::InvalidParameter;
+
     QString time = QTime::currentTime().toString("HH:mm");
     return mDataMgr->addRecord(year, month, day, time, content);
 }
 
 QList<IndexEntry> ReportService::getMonthIndex(int year, int month)
 {
+    if (!localAccessAllowed()) return {};
+
     return mDataMgr->getMonthIndex(year, month);
 }
 
 QList<DailyRecord> ReportService::getDailyRecords(int year, int month, int day)
 {
+    if (!localAccessAllowed()) return {};
+
     return mDataMgr->getDailyRecords(year, month, day);
 }
 
 QList<IndexEntry> ReportService::getIndexOlderThan(const QDate &threshold)
 {
+    if (!localAccessAllowed()) return {};
+
     QList<IndexEntry> result;
     if (mDataMgr->getIndexOlderThan(threshold, result) == ErrorCode::InternalError) {
         LogManager::instance()->error(
@@ -44,11 +52,15 @@ QList<IndexEntry> ReportService::getIndexOlderThan(const QDate &threshold)
 
 bool ReportService::hasPendingBatches()
 {
+    if (!localAccessAllowed()) return true;
+
     return mDataMgr->hasPendingBatches();
 }
 
 ErrorCode ReportService::clearDate(int year, int month, int day)
 {
+    if (!localAccessAllowed()) return ErrorCode::InvalidParameter;
+
     if (mDataMgr->clearDate(year, month, day))
         return ErrorCode::Success;
     return ErrorCode::StorageError;
@@ -56,6 +68,8 @@ ErrorCode ReportService::clearDate(int year, int month, int day)
 
 ErrorCode ReportService::clearDateRange(const QDate &start, const QDate &end)
 {
+    if (!localAccessAllowed()) return ErrorCode::InvalidParameter;
+
     if (mDataMgr->clearDateRange(start, end))
         return ErrorCode::Success;
     return ErrorCode::StorageError;
@@ -63,6 +77,8 @@ ErrorCode ReportService::clearDateRange(const QDate &start, const QDate &end)
 
 int ReportService::clearDates(const QList<QDate> &dates)
 {
+    if (!localAccessAllowed()) return 0;
+
     MigrationWriteGate::Write write(mDataMgr->writeGate());
     if (!write) return 0;
     int cleared = 0;
@@ -74,11 +90,15 @@ int ReportService::clearDates(const QList<QDate> &dates)
 
 QJsonObject ReportService::getStorageStats()
 {
+    if (!localAccessAllowed()) return {};
+
     return mDataMgr->getStorageStats();
 }
 
 bool ReportService::backupToZip(const QList<QDate> &dates, const QString &outputPath)
 {
+    if (!localAccessAllowed()) return false;
+
     SimpleZipWriter writer;
     if (!writer.open(outputPath))
         return false;
@@ -99,6 +119,8 @@ bool ReportService::backupToZip(const QList<QDate> &dates, const QString &output
 
 bool ReportService::restoreFromZip(const QString &zipPath)
 {
+    if (!localAccessAllowed()) return false;
+
     Q_UNUSED(zipPath)
     // TODO: Implement ZIP restore with SimpleZipReader
     return false;

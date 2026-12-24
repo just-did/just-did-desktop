@@ -80,6 +80,7 @@ Basic.Popup {
             Label {
                 Layout.fillWidth: true
                 text: root.activePage === "migration" ? qsTr("数据迁移")
+                    : root.activePage === "security" ? qsTr("访问保护")
                     : root.activePage === "backup" ? qsTr("备份与导入")
                     : root.activePage === "storage" ? qsTr("存储管理") : qsTr("数据管理")
                 color: theme.ink
@@ -90,6 +91,7 @@ Basic.Popup {
             JournalButton {
                 quiet: true
                 compact: true
+                objectName: "closeSettings"
                 text: qsTr("关闭")
                 Accessible.name: qsTr("关闭数据管理")
                 onClicked: root.close()
@@ -101,7 +103,7 @@ Basic.Popup {
         StackLayout {
             Layout.fillWidth: true
             Layout.fillHeight: true
-            currentIndex: root.activePage === "migration" ? 1 : root.activePage === "storage" ? 2 : root.activePage === "backup" ? 3 : 0
+            currentIndex: root.activePage === "migration" ? 1 : root.activePage === "storage" ? 2 : root.activePage === "backup" ? 3 : root.activePage === "security" ? 4 : 0
 
             ColumnLayout {
                 spacing: 10
@@ -153,8 +155,8 @@ Basic.Popup {
                             id: migrationButton
                             enabled: !root.backupLocked
                             objectName: "settingsMigrationButton"
-                            text: root.scanLocked ? qsTr("继续") : qsTr("打开")
-                            Accessible.name: root.scanLocked ? qsTr("继续数据迁移") : qsTr("打开数据迁移")
+                            text: root.scanLocked ? qsTr("继续") : qsTr("进入")
+                            Accessible.name: root.scanLocked ? qsTr("继续数据迁移") : qsTr("进入数据迁移")
                             onClicked: root.migrationRequested()
                         }
                     }
@@ -198,8 +200,8 @@ Basic.Popup {
                             id: storageButton
                             objectName: "settingsStorageButton"
                             enabled: !root.migrationLocked
-                            text: qsTr("打开")
-                            Accessible.name: qsTr("打开存储管理")
+                            text: qsTr("进入")
+                            Accessible.name: qsTr("进入存储管理")
                             onClicked: root.storageRequested()
                         }
                     }
@@ -242,9 +244,53 @@ Basic.Popup {
                         JournalButton {
                             id: backupButton
                             objectName: "settingsBackupButton"
-                            text: root.backupLocked ? qsTr("继续") : qsTr("打开")
-                            Accessible.name: root.backupLocked ? qsTr("继续备份与导入") : qsTr("打开备份与导入")
+                            text: root.backupLocked ? qsTr("继续") : qsTr("进入")
+                            Accessible.name: root.backupLocked ? qsTr("继续备份与导入") : qsTr("进入备份与导入")
                             onClicked: root.backupRequested()
+                        }
+                    }
+                }
+                Rectangle {
+                    Layout.fillWidth: true
+                    implicitHeight: accessRow.implicitHeight + 18
+                    radius: 8
+                    color: theme.tint
+                    border.color: theme.rule
+
+                    RowLayout {
+                        id: accessRow
+                        anchors.fill: parent
+                        anchors.margins: 9
+                        spacing: 10
+
+                        ColumnLayout {
+                            Layout.fillWidth: true
+                            spacing: 3
+                            Label {
+                                Layout.fillWidth: true
+                                text: qsTr("访问保护")
+                                color: theme.ink
+                                font.family: theme.face
+                                font.pixelSize: 14
+                                font.weight: Font.DemiBold
+                            }
+                            Label {
+                                Layout.fillWidth: true
+                                wrapMode: Text.Wrap
+                                text: appAccess.enabled ? qsTr("已开启应用访问保护。")
+                                    : qsTr("锁定应用，验证身份后才能查看和记录。")
+                                color: theme.muted
+                                font.family: theme.face
+                                font.pixelSize: 12
+                            }
+                        }
+
+                        JournalButton {
+                            id: accessButton
+                            objectName: "settingsAccessButton"
+                            text: qsTr("进入")
+                            Accessible.name: qsTr("进入访问保护设置")
+                            onClicked: root.showPage("security")
                         }
                     }
                 }
@@ -275,6 +321,7 @@ Basic.Popup {
                 controller: root.backupController
                 migrationLocked: root.migrationLocked
             }
+            AccessSettings {}
         }
     }
 }

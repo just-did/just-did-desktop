@@ -164,7 +164,7 @@ Item {
 
                     Label {
                         Layout.fillWidth: true
-                        text: !root.controller.networkLabel ? qsTr("未选网卡，将使用自动选择的局域网地址")
+                        text: !root.controller || !root.controller.networkLabel ? qsTr("未选网卡，将使用自动选择的局域网地址")
                             : root.controller.networkLabel
                         textFormat: Text.PlainText
                         wrapMode: Text.WrapAnywhere
@@ -247,7 +247,7 @@ Item {
                                 rightPadding: 9
                                 hoverEnabled: true
                                 text: modelData.label
-                                highlighted: modelData.label === root.controller.networkLabel
+                                highlighted: !!root.controller && modelData.label === root.controller.networkLabel
                                 contentItem: RowLayout {
                                     spacing: 8
                                     Label {
