@@ -5,6 +5,7 @@ import QtQuick.Layouts
 
 Rectangle {
     id: root
+    property var hostWindow
     color: theme.canvas
     readonly property bool migrationLocked: !!migrationVM && migrationVM.locked
     readonly property bool compact: height < 515
@@ -534,6 +535,9 @@ Rectangle {
 
                     ScrollableTextArea {
                         id: inputArea
+                        objectName: "mainDraftEditor"
+                        Component.onCompleted: text = root.hostWindow ? root.hostWindow.mainDraft : ""
+                        onTextChanged: if (root.hostWindow && !appAccess.locked) root.hostWindow.mainDraft = text
                         Layout.fillWidth: true
                         Layout.fillHeight: true
                         showVerticalScrollBar: false

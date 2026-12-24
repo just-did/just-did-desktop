@@ -129,8 +129,12 @@ bool MigrationSession::loadManifest()
     }
     return true;
 }
-void MigrationSession::startExport() { begin(true); }
-void MigrationSession::startImport() { begin(false); }
+void MigrationSession::startExport() {
+    if (!localAccessAllowed()) return;
+ begin(true); }
+void MigrationSession::startImport() {
+    if (!localAccessAllowed()) return;
+ begin(false); }
 void MigrationSession::begin(bool isExport)
 {
     if (locked() || mWorker || mStore.hasPreparedCommit() || serviceRunning()) return;
@@ -210,6 +214,8 @@ QVariantList MigrationSession::availableNetworks() const
 
 bool MigrationSession::requestNetworkSelection()
 {
+    if (!localAccessAllowed()) return false;
+
     if (serviceRunning()) {
         setNotice(QStringLiteral("请先停止迁移服务，再切换网卡。"));
         return false;
@@ -224,6 +230,8 @@ bool MigrationSession::requestNetworkSelection()
 
 bool MigrationSession::selectNetwork(const QString &interfaceName, const QString &address)
 {
+    if (!localAccessAllowed()) return false;
+
     if (!requestNetworkSelection()) return false;
     for (const auto &value : availableNetworks()) {
         const auto candidate = value.toMap();
@@ -260,6 +268,8 @@ void MigrationSession::closeService()
 
 void MigrationSession::stopService()
 {
+    if (!localAccessAllowed()) return;
+
     if (!serviceRunning()) return;
     if (transferInProgress()) {
         setNotice(QStringLiteral("迁移传输仍在进行。请等传输结束；若已断开，请稍后再试。"));
@@ -344,6 +354,8 @@ void MigrationSession::pairing()
 }
 void MigrationSession::renewPairing()
 {
+    if (!localAccessAllowed()) return;
+
     if (mWorker || mStore.hasPreparedCommit()) return;
     if (serviceRunning() && transferInProgress()) {
         setNotice(QStringLiteral("迁移传输仍在进行，请等传输结束后再刷新二维码。"));
@@ -360,6 +372,8 @@ void MigrationSession::renewPairing()
 }
 void MigrationSession::cancel()
 {
+    if (!localAccessAllowed()) return;
+
     if (mTask.isEmpty() || mWorker || mStore.hasPreparedCommit()) return;
     QString error;
     const auto abandoned = jobId();
@@ -608,6 +622,8 @@ void MigrationSession::activatePreparedImport()
 
 void MigrationSession::confirmImport()
 {
+    if (!localAccessAllowed()) return;
+
     if (state() == "COMMITTING" && mActivationFailed) {
         mActivationFailed = false;
         setNotice(QStringLiteral("正在启用合并后的数据…"));

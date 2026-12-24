@@ -1,4 +1,5 @@
 #pragma once
+#include "common/LocalUiGate.h"
 
 #include <QString>
 #include <QList>
@@ -10,7 +11,7 @@
 
 class DataManager;
 
-class ReportService
+class ReportService : public LocalUiGate
 {
 public:
     explicit ReportService(DataManager *dataMgr);

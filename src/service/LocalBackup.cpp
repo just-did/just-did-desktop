@@ -196,6 +196,8 @@ bool LocalBackup::release(bool discardCandidate)
 }
 QUrl LocalBackup::suggestedExportFile(const QUrl &folder) const
 {
+    if (!localAccessAllowed()) return {};
+
     const QFileInfo requested(folder.toLocalFile());
     QString directory = folder.isLocalFile() && requested.isDir()
         ? requested.absoluteFilePath() : QStandardPaths::writableLocation(QStandardPaths::DocumentsLocation);
@@ -211,8 +213,12 @@ QUrl LocalBackup::suggestedExportFile(const QUrl &folder) const
     return QUrl::fromLocalFile(pathAt(directory, base + '-'
         + QUuid::createUuid().toString(QUuid::WithoutBraces) + ".zip"));
 }
-void LocalBackup::exportTo(const QUrl &file) { start(file, false); }
-void LocalBackup::previewImport(const QUrl &file) { start(file, true); }
+void LocalBackup::exportTo(const QUrl &file) {
+    if (!localAccessAllowed()) return;
+ start(file, false); }
+void LocalBackup::previewImport(const QUrl &file) {
+    if (!localAccessAllowed()) return;
+ start(file, true); }
 void LocalBackup::start(const QUrl &url, bool importing)
 {
     if (locked() || busy()) return;
@@ -286,6 +292,8 @@ void LocalBackup::start(const QUrl &url, bool importing)
 }
 void LocalBackup::confirmImport()
 {
+    if (!localAccessAllowed()) return;
+
     if (mPhase != "preview" && mPhase != "retry") return;
     setState("applying", tr(u8"正在启用合并后的数据…"));
     QTimer::singleShot(0, this, &LocalBackup::activate);
@@ -317,6 +325,8 @@ bool LocalBackup::canCancel() const
 }
 void LocalBackup::cancel()
 {
+    if (!localAccessAllowed()) return;
+
     if (!canCancel()) return;
     const bool released = release(true);
     mSummary.clear();
@@ -325,6 +335,8 @@ void LocalBackup::cancel()
 }
 void LocalBackup::openFolder() const
 {
+    if (!localAccessAllowed()) return;
+
     if (!mOutput.isEmpty())
         QDesktopServices::openUrl(QUrl::fromLocalFile(QFileInfo(mOutput).absolutePath()));
 }

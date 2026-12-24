@@ -168,6 +168,9 @@ Window {
 
                 ScrollableTextArea {
                     id: inputArea
+                    objectName: "floatingDraftEditor"
+                    Component.onCompleted: text = floatingWin.mainWindow ? floatingWin.mainWindow.floatingDraft : ""
+                    onTextChanged: if (floatingWin.mainWindow && !appAccess.locked) floatingWin.mainWindow.floatingDraft = text
                     anchors.fill: parent
                     anchors.margins: 4
                     placeholderText: qsTr("刚刚做了什么？")

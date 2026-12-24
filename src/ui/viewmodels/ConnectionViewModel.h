@@ -1,4 +1,5 @@
 #pragma once
+#include "common/LocalUiGate.h"
 
 #include <QObject>
 #include <QString>
@@ -9,7 +10,7 @@ class HttpServer;
 class SyncService;
 class QRCodeProvider;
 
-class ConnectionViewModel : public QObject
+class ConnectionViewModel : public QObject, public LocalUiGate
 {
     Q_OBJECT
     Q_PROPERTY(bool started READ started NOTIFY startedChanged)

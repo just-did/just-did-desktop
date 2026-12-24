@@ -104,6 +104,8 @@ void ConnectionViewModel::setNetworkNotice(const QString &message, bool warning)
 
 bool ConnectionViewModel::requestNetworkSelection()
 {
+    if (!localAccessAllowed()) return false;
+
     if (mStarted) {
         setNetworkNotice(QStringLiteral("请先停止同步服务，再切换网卡。"), true);
         return false;
@@ -118,6 +120,8 @@ bool ConnectionViewModel::requestNetworkSelection()
 
 bool ConnectionViewModel::selectNetwork(const QString &name, const QString &address)
 {
+    if (!localAccessAllowed()) return false;
+
     if (!requestNetworkSelection()) return false;
     for (const auto &option : availableNetworks()) {
         const auto row = option.toMap();
@@ -134,6 +138,8 @@ bool ConnectionViewModel::selectNetwork(const QString &name, const QString &addr
 
 void ConnectionViewModel::startServer()
 {
+    if (!localAccessAllowed()) return;
+
     if (mStarted) return;
     const auto candidates = HttpServer::networkCandidates();
     const auto address = mSelectedAddress.isEmpty() ? selectLanAddress(candidates) : mSelectedAddress;
@@ -161,6 +167,8 @@ void ConnectionViewModel::startServer()
 
 void ConnectionViewModel::stopServer()
 {
+    if (!localAccessAllowed()) return;
+
     if (!mStarted) return;
     if (mServer->hasActiveSync()) {
         setNetworkNotice(QStringLiteral("正在同步，请等当前操作完成后再停止。"), true);
@@ -179,7 +187,9 @@ void ConnectionViewModel::checkBinding()
     setNetworkNotice(QStringLiteral("网卡已断开或地址变了。请选择可用网卡，启动后重新扫码。"), true);
 }
 
-void ConnectionViewModel::setPort(int port) { mPort = port; emit portChanged(); }
+void ConnectionViewModel::setPort(int port) {
+    if (!localAccessAllowed()) return;
+ mPort = port; emit portChanged(); }
 
 void ConnectionViewModel::refreshQR()
 {

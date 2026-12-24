@@ -1,4 +1,5 @@
 #pragma once
+#include "common/LocalUiGate.h"
 #include <QObject>
 #include <QUrl>
 #include <QVariantMap>
@@ -8,7 +9,7 @@ class DataManager;
 class DatabaseManager;
 class QThread;
 
-class LocalBackup : public QObject {
+class LocalBackup : public QObject, public LocalUiGate {
     Q_OBJECT
     Q_PROPERTY(bool locked READ locked NOTIFY changed)
     Q_PROPERTY(bool canCancel READ canCancel NOTIFY changed)

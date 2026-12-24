@@ -1,4 +1,5 @@
 #pragma once
+#include "common/LocalUiGate.h"
 #include "MigrationHttpServer.h"
 #include "MigrationPackage.h"
 #include <QJsonObject>
@@ -13,7 +14,7 @@ class DatabaseManager;
 class MigrationStore;
 class QThread;
 
-class MigrationSession : public QObject {
+class MigrationSession : public QObject, public LocalUiGate {
     Q_OBJECT
     Q_PROPERTY(QString state READ state NOTIFY changed)
     Q_PROPERTY(QString message READ message NOTIFY changed)

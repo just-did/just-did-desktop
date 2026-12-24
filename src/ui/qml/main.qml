@@ -14,15 +14,31 @@ ApplicationWindow {
 
     property var floatingWin: null
 
-    function openMigration() { mainContent.openMigration() }
-    function openSettings() { mainContent.openSettings() }
+    property string mainDraft: ""
+    property string floatingDraft: ""
+    function openMigration() { if (!appAccess.locked && content.item) content.item.openMigration() }
+    function openSettings() { if (!appAccess.locked && content.item) content.item.openSettings() }
 
     JournalPalette { id: theme }
 
-    Component.onCompleted: {
+    function prepareFloating() {
+        if (appAccess.locked || floatingWin) return
         const component = Qt.createComponent("FloatingWindow.qml")
         if (component.status === Component.Ready)
             floatingWin = component.createObject(null, { "mainWindow": appWindow })
+    }
+
+    Component.onCompleted: prepareFloating()
+    Connections {
+        target: appAccess
+        function onLockedChanged() {
+            if (appAccess.locked) {
+                if (floatingWin) { floatingWin.hide(); floatingWin.destroy(); floatingWin = null }
+                appWindow.show()
+                appWindow.raise()
+                appWindow.requestActivate()
+            } else prepareFloating()
+        }
     }
 
     Rectangle {
@@ -83,6 +99,13 @@ ApplicationWindow {
             spacing: 3
 
             JournalButton {
+                objectName: "lockApplication"
+                visible: appAccess.enabled && !appAccess.locked
+                text: qsTr("锁定"); compact: true
+                onClicked: appAccess.lock()
+            }
+            JournalButton {
+                visible: !appAccess.locked
                 objectName: "openSettingsButton"
                 text: qsTr("数据管理")
                 compact: true
@@ -93,9 +116,11 @@ ApplicationWindow {
                 text: "−"
                 quiet: true
                 compact: true
+                objectName: "switchToFloating"
                 Accessible.name: qsTr("切换到悬浮窗")
                 ToolTip.visible: hovered
                 ToolTip.text: Accessible.name
+                visible: !appAccess.locked
                 enabled: appWindow.floatingWin !== null
                 onClicked: {
                     appWindow.visible = false
@@ -114,11 +139,15 @@ ApplicationWindow {
         }
     }
 
-    MainWindow {
-        id: mainContent
+    Loader {
+        id: content
+        objectName: "sessionContent"
+        sourceComponent: appAccess.locked ? lockedPage : diaryPage
         anchors.top: titleBar.bottom
         anchors.bottom: parent.bottom
         anchors.left: parent.left
         anchors.right: parent.right
     }
+    Component { id: lockedPage; UnlockView {} }
+    Component { id: diaryPage; MainWindow { hostWindow: appWindow; objectName: "diaryContent" } }
 }
