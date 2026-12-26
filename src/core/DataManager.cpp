@@ -1,15 +1,46 @@
 #include "DataManager.h"
 #include "FileManager.h"
 #include "DatabaseManager.h"
+#include "TransferData.h"
 #include "common/Constants.h"
 
 #include <QFile>
 #include <QFileInfo>
+#include <QSet>
 #include <QThread>
 #include <QDir>
 #include <QSqlQuery>
 #include <QSqlDatabase>
 #include <algorithm>
+
+namespace {
+// A whole-day snapshot belongs to its own ledger entry. Applying a different
+// pending snapshot for the same date would overwrite an unknown merge base.
+bool pendingCoverageCompatible(DatabaseManager &db, const QString &batchId,
+                               const QList<QDate> &dates, bool resume)
+{
+    QSet<QDate> requested;
+    for (const auto &date : dates) requested.insert(date);
+    QList<QPair<QString, QString>> pending;
+    if (!db.getCoveringBatches(pending)) return false;
+    for (const auto &entry : pending) {
+        if (entry.first == batchId) {
+            if (!resume) return false;
+            continue;
+        }
+        if (entry.first.isEmpty() || entry.second.isEmpty()) return false;
+        QSet<QDate> otherDates;
+        for (const auto &value : entry.second.split(',', Qt::KeepEmptyParts)) {
+            const auto date = QDate::fromString(value, "yyyyMMdd");
+            if (!date.isValid() || date.toString("yyyyMMdd") != value
+                || otherDates.contains(date) || requested.contains(date))
+                return false;
+            otherDates.insert(date);
+        }
+    }
+    return true;
+}
+}
 
 DataManager::DataManager(FileManager *fileMgr, DatabaseManager *dbMgr, QObject *parent)
     : QObject(parent), mFileMgr(fileMgr), mDbMgr(dbMgr)
@@ -19,6 +50,7 @@ DataManager::DataManager(FileManager *fileMgr, DatabaseManager *dbMgr, QObject *
 ErrorCode DataManager::addRecord(int year, int month, int day,
                                   const QString &time, const QString &content)
 {
+    if (!mRootUsable) return ErrorCode::MigrationInProgress;
     MigrationWriteGate::Write write(mWriteGate);
     if (!write) return ErrorCode::MigrationInProgress;
 
@@ -80,6 +112,7 @@ ErrorCode DataManager::addRecord(int year, int month, int day,
 ErrorCode DataManager::mergeRecords(const QMap<QDate, QList<DailyRecord>> &recordsByDate,
                                      const QString &batchId)
 {
+    if (!mRootUsable) return ErrorCode::MigrationInProgress;
     MigrationWriteGate::Write write(mWriteGate);
     if (!write) return ErrorCode::MigrationInProgress;
 
@@ -103,6 +136,8 @@ ErrorCode DataManager::mergeRecords(const QMap<QDate, QList<DailyRecord>> &recor
 
     // ---- 暂存：仅状态记录不存在时执行 ----
     if (status.isEmpty()) {
+        if (!pendingCoverageCompatible(*mDbMgr, batchId, dates, false))
+            return ErrorCode::StorageError;
         for (const auto &date : dates) {
             // 清理该批旧快照（脏数据）
             mFileMgr->removeSnapshot(batchId, date.year(), date.month(), date.day());
@@ -141,37 +176,73 @@ ErrorCode DataManager::mergeRecords(const QMap<QDate, QList<DailyRecord>> &recor
 
 ErrorCode DataManager::coverBatch(const QString &batchId, const QList<QDate> &dates)
 {
+    if (!mRootUsable) return ErrorCode::MigrationInProgress;
     MigrationWriteGate::Write write(mWriteGate);
     if (!write) return ErrorCode::MigrationInProgress;
 
+    // Only a confirmed COVERING ledger permits repairing an interrupted rename.
+    // A DONE batch stays idempotent even if its dates were later cleaned.
+    const auto status = mDbMgr->getBatchStatus(batchId);
+    if (status == Constants::BATCH_STATUS_DONE) return ErrorCode::Success;
+    if (status != Constants::BATCH_STATUS_COVERING) return ErrorCode::InternalError;
+    QSet<QDate> registered, requested;
+    for (const auto &value : mDbMgr->getBatchDates(batchId)) {
+        const auto date = QDate::fromString(value, "yyyyMMdd");
+        if (!date.isValid() || date.toString("yyyyMMdd") != value || registered.contains(date))
+            return ErrorCode::InternalError;
+        registered.insert(date);
+    }
     for (const auto &date : dates) {
-        QString snapshotPath = mFileMgr->buildSnapshotPath(batchId, date.year(), date.month(), date.day());
-        if (!QFile::exists(snapshotPath)) {
-            // 快照缺失 = 该日已 rename 完成（断点续跑）
-            continue;
+        if (!date.isValid() || requested.contains(date)) return ErrorCode::InvalidParameter;
+        requested.insert(date);
+    }
+    if (registered != requested) return ErrorCode::InternalError;
+    if (!pendingCoverageCompatible(*mDbMgr, batchId, dates, true))
+        return ErrorCode::StorageError;
+
+    for (const auto &date : dates) {
+        const int y = date.year(), m = date.month(), d = date.day();
+        const QString snapshotPath = mFileMgr->buildSnapshotPath(batchId, y, m, d);
+        const QString targetPath = mFileMgr->buildAbsolutePath(y, m, d);
+        const QFileInfo snapshot(snapshotPath), target(targetPath);
+        const QString relativePath = mFileMgr->buildRelativePath(y, m, d);
+        qint64 fileSize = 0;
+
+        if (snapshot.exists() || snapshot.isSymLink() || snapshot.isJunction()) {
+            if (!TransferData::validateRecoveryDayFile(snapshotPath, &fileSize))
+                return ErrorCode::StorageError;
+            if (target.isSymLink() || target.isJunction()
+                || (target.exists() && (!target.isFile() || !QFile::remove(targetPath))))
+                return ErrorCode::StorageError;
+            if (!QFile::rename(snapshotPath, targetPath)) return ErrorCode::StorageError;
+        } else {
+            // Crash after rename but before the index upsert leaves the final
+            // file present with a missing/stale index. Reconcile metadata only;
+            // do not re-merge contents or invent a missing diary.
+            if (!TransferData::validateRecoveryDayFile(targetPath, &fileSize))
+                return ErrorCode::StorageError;
         }
 
-        qint64 fileSize = QFileInfo(snapshotPath).size();
-        QString targetPath = mFileMgr->buildAbsolutePath(date.year(), date.month(), date.day());
-
-        QFile::remove(targetPath);
-        if (!QFile::rename(snapshotPath, targetPath)) {
-            return ErrorCode::StorageError;
-        }
-
-        // rename 后更新索引，保证索引反映真实文件
-        mDbMgr->upsertIndexEntry(date.year(), date.month(), date.day(),
-                                 mFileMgr->buildRelativePath(date.year(), date.month(), date.day()), fileSize);
-        emit dataChanged(date.year(), date.month(), date.day());
+        const auto previous = mDbMgr->getIndexEntry(y, m, d);
+        if (previous && previous->version < 1) return ErrorCode::InternalError;
+        const int expectedVersion = previous ? previous->version : 1;
+        if (!previous || previous->path != relativePath || previous->fileSize != fileSize)
+            mDbMgr->upsertIndexEntry(y, m, d, relativePath, fileSize);
+        const auto verified = mDbMgr->getIndexEntry(y, m, d);
+        if (!verified || verified->path != relativePath || verified->fileSize != fileSize
+            || verified->version != expectedVersion)
+            return ErrorCode::InternalError;
+        emit dataChanged(y, m, d);
     }
 
     mDbMgr->updateBatchStatus(batchId, Constants::BATCH_STATUS_DONE);
-
-    return ErrorCode::Success;
+    return mDbMgr->getBatchStatus(batchId) == Constants::BATCH_STATUS_DONE
+        ? ErrorCode::Success : ErrorCode::InternalError;
 }
 
 QList<IndexEntry> DataManager::getUpdatedIndexForBatch(const QString &batchId)
 {
+    if (!mRootUsable) return {};
     QStringList dates = mDbMgr->getBatchDates(batchId);
     QList<IndexEntry> result;
     for (const auto &ds : dates) {
@@ -187,43 +258,65 @@ QList<IndexEntry> DataManager::getUpdatedIndexForBatch(const QString &batchId)
 
 QList<IndexEntry> DataManager::getMonthIndex(int year, int month)
 {
+    if (!mRootUsable) return {};
     return mDbMgr->getIndexByMonth(year, month);
 }
 
 ErrorCode DataManager::getIndexForDates(const QList<QDate> &dates, QList<IndexEntry> &out)
 {
+    if (!mRootUsable) return ErrorCode::InternalError;
     return mDbMgr->getIndexByDates(dates, out) ? ErrorCode::Success : ErrorCode::InternalError;
 }
 
 ErrorCode DataManager::getIndexOlderThan(const QDate &threshold, QList<IndexEntry> &out)
 {
+    if (!mRootUsable) return ErrorCode::InternalError;
     return mDbMgr->getIndexOlderThan(threshold, out) ? ErrorCode::Success : ErrorCode::InternalError;
 }
 
-bool DataManager::activateMigrationRoot(const QString &candidateRoot,
+bool DataManager::activateMigrationRoot(const QString &baseRoot,
                                         const std::function<bool()> &commit)
 {
-    // The ordinary UI and HTTP database callers run synchronously on our
-    // owning thread. Migration workers have separate connections and roots.
-    if (QThread::currentThread() != thread() || !mWriteGate.locked()) return false;
-    if (!mDbMgr->rebindExisting(QDir(candidateRoot).filePath("just_do.db"), commit)) return false;
-    mFileMgr->rebindRoot(candidateRoot);
+    if (QThread::currentThread() != thread() || !mWriteGate.locked() || !commit) return false;
+    // Before publishing, the active owner must release every SQLite handle.
+    // A failed publication leaves data unavailable until verified recovery/retry.
+    mRootUsable = false;
+    if (!mCheckpointComplete) {
+        // A checkpoint might previously have closed the handle but failed
+        // because a sidecar remained. Retry the checkpoint, not publication.
+        if (!mDbMgr->isOpen()
+            && !mDbMgr->openExisting(QDir(baseRoot).filePath("just_do.db"), false))
+            return false;
+        if (!mDbMgr->checkpointAndClose()) {
+            mRootUsable = mDbMgr->isOpen();
+            return false;
+        }
+        mCheckpointComplete = true;
+    }
+    if (!commit()) return false;
+    if (!mDbMgr->openExisting(QDir(baseRoot).filePath("just_do.db"))) return false;
+    mFileMgr->rebindRoot(baseRoot);
+    mRootUsable = true;
+    mCheckpointComplete = false;
     return true;
 }
 
 bool DataManager::hasPendingBatches()
 {
+    if (!mRootUsable) return true;
     bool has = false;
     return mDbMgr->hasPendingBatches(has) && has;
 }
 
 QList<DailyRecord> DataManager::getDailyRecords(int year, int month, int day)
 {
+    if (!mRootUsable) return {};
     return mFileMgr->readDailyFile(year, month, day);
 }
 
 bool DataManager::clearDate(int year, int month, int day)
 {
+    if (!mRootUsable) return false;
     MigrationWriteGate::Write write(mWriteGate);
     if (!write) return false;
 
@@ -235,6 +328,7 @@ bool DataManager::clearDate(int year, int month, int day)
 
 bool DataManager::clearDateRange(const QDate &start, const QDate &end)
 {
+    if (!mRootUsable) return false;
     MigrationWriteGate::Write write(mWriteGate);
     if (!write) return false;
 
@@ -248,6 +342,7 @@ bool DataManager::clearDateRange(const QDate &start, const QDate &end)
 
 QJsonObject DataManager::getStorageStats()
 {
+    if (!mRootUsable) return {};
     return mFileMgr->getStats();
 }
 
@@ -258,6 +353,7 @@ QString DataManager::buildRelativePath(int year, int month, int day)
 
 DataManager::FetchResult DataManager::fetchFiles(const QList<QDate> &dates)
 {
+    if (!mRootUsable) return {};
     FetchResult result;
     for (const auto &date : dates) {
         // 按文件存在性收录：文件存在即收入（空文件也收），不存在跳过

@@ -10,7 +10,15 @@
 class MigrationStore
 {
 public:
+    ~MigrationStore();
     bool open(const QString &configuredRoot, QString *error = nullptr);
+    bool resolveLegacyRoot(bool useLegacy, QString *error = nullptr);
+    void finishCleanup();
+    // Successful automatic legacy adoption is presented once, after the UI is ready.
+    bool takeAutomaticLegacyMigrationNotice(QString *error = nullptr);
+    bool requiresExistingDatabase() const { return mRequireExistingDatabase; }
+    bool markDatabaseInitialized(QString *error = nullptr);
+    QString legacyChoiceSummary() const { return mLegacySummary; }
     static bool validId(const QString &id);
     QString baseRoot() const { return mBaseRoot; }
     QString activeRoot() const { return mActiveRoot; }
@@ -43,8 +51,18 @@ public:
     static bool localTask(const QJsonObject &task);
 
 private:
-    bool recoverCommit(QString *error);
-    bool recoverLocalCommit(QString *error);
+    bool resolveLegacyRootImpl(bool useLegacy, bool automatic, QString *error);
+    void pruneEmptyStateDirs();
+    void pruneDeliveredExports();
+    QString transactionDir() const;
+    QString legacyRoot(const QString &id) const;
+    bool recoverReplacement(QString *error);
+    bool writeIntent(const QJsonObject &intent, QString *error);
+    bool cleanupIntent(const QJsonObject &intent);
+    bool removeOwnedTree(const QString &path) const;
+    bool readLegacyPointer(QJsonObject &pointer, QString *error) const;
+    bool finalizeReplacement(QJsonObject &intent, QString *error);
+    bool recordRollback(QJsonObject &intent, QString *error);
     bool clearTaskFile(QString *error);
     bool ensureReceipt(const QString &directory, const QString &exportId,
                        const QJsonObject &receipt, QString *error);
@@ -55,6 +73,20 @@ private:
     QString mActiveRoot;
     QString mStateDir;
     QJsonObject mTask;
+    QJsonObject mLegacyPointer;
+    QString mLegacyDigest;
+    QString mConfiguredDigest;
+    QString mLegacySummary;
+    // The stable sibling lock survives manual removal of migration history.
+    // The legacy lock remains for interoperability with pre-v2 binaries.
+    std::unique_ptr<QLockFile> mIndependentLock;
     std::unique_ptr<QLockFile> mLock;
+#ifdef Q_OS_WIN
+    void *mIndependentLockGuard = nullptr;
+    void *mLegacyLockGuard = nullptr;
+#endif
     bool mPrepared = false;
+    bool mLayoutKnown = false;
+    bool mRequireExistingDatabase = false;
+    bool mDatabaseInitialized = false;
 };

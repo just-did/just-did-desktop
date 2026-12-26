@@ -573,6 +573,7 @@ Rectangle {
 
     Rectangle {
         id: toast
+        objectName: "mainToast"
         anchors.horizontalCenter: parent.horizontalCenter
         anchors.top: parent.top
         anchors.topMargin: 12

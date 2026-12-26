@@ -15,7 +15,11 @@ class DatabaseManager
 public:
     ~DatabaseManager() { close(); }
     bool open(const QString &dbPath);
-    bool rebindExisting(const QString &dbPath, const std::function<bool()> &commit);
+    // Existing-only access: never create or migrate the target database.
+    bool openExisting(const QString &dbPath, bool enableWal = true);
+    bool isOpen() const { return mDb.isOpen(); }
+    bool checkpointAndClose(QString *error = nullptr);
+    static bool checkpointExisting(const QString &dbPath, QString *error = nullptr);
     void close();
 
     std::optional<IndexEntry> getIndexEntry(int year, int month, int day);
@@ -34,6 +38,7 @@ public:
     void insertBatchRecord(const QString &batchId, const QString &dates, const QString &status);
     void updateBatchStatus(const QString &batchId, const QString &status);
     QStringList getBatchDates(const QString &batchId);
+    bool getCoveringBatches(QList<QPair<QString, QString>> &out);
     QList<QPair<QString, QString>> getCoveringBatches();   // 全部「覆盖中」批次 (batch_id, dates)
     // 是否存在「覆盖中」批次；SQL 执行失败返回 false
     bool hasPendingBatches(bool &out);

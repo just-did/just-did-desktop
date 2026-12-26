@@ -43,3 +43,18 @@ add_executable(justdid_record_list_model_tests
 target_link_libraries(justdid_record_list_model_tests PRIVATE justdid_common Qt6::Core)
 target_include_directories(justdid_record_list_model_tests PRIVATE ${CMAKE_SOURCE_DIR}/src)
 add_test(NAME justdid_record_list_model_tests COMMAND justdid_record_list_model_tests)
+
+add_executable(justdid_replacement_tests test_replacement_transaction.cpp)
+target_link_libraries(justdid_replacement_tests PRIVATE justdid_core Qt6::Core)
+target_include_directories(justdid_replacement_tests PRIVATE ${CMAKE_SOURCE_DIR}/src)
+add_test(NAME justdid_replacement_tests COMMAND justdid_replacement_tests)
+
+add_executable(justdid_legacy_root_tests test_legacy_root.cpp)
+target_link_libraries(justdid_legacy_root_tests PRIVATE justdid_core Qt6::Core)
+target_include_directories(justdid_legacy_root_tests PRIVATE ${CMAKE_SOURCE_DIR}/src)
+add_test(NAME justdid_legacy_root_tests COMMAND justdid_legacy_root_tests)
+
+add_executable(justdid_state_history_tests test_state_history.cpp)
+target_link_libraries(justdid_state_history_tests PRIVATE justdid_core Qt6::Core)
+target_include_directories(justdid_state_history_tests PRIVATE ${CMAKE_SOURCE_DIR}/src)
+add_test(NAME justdid_state_history_tests COMMAND justdid_state_history_tests)

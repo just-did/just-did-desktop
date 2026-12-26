@@ -4,9 +4,11 @@
 #include "DatabaseManager.h"
 #include "FileManager.h"
 #include "DataManager.h"
+#include "TransferData.h"
 
 #include <QCoreApplication>
 #include <QDir>
+#include <QFileInfo>
 
 AppCore::AppCore(QObject *parent) : QObject(parent) {}
 
@@ -16,11 +18,11 @@ AppCore *AppCore::instance()
     return &inst;
 }
 
-bool AppCore::init()
+bool AppCore::init(const LegacyChoice &legacyChoice)
 {
     // 1. LogManager
     if (!LogManager::instance()->init("logs")) {
-        emit startupFailed("日志系统初始化失败");
+        emit startupFailed(QStringLiteral("STARTUP_LOG_INITIALIZATION_FAILED"));
         return false;
     }
     LogManager::instance()->info("日志系统初始化完成");
@@ -41,20 +43,63 @@ bool AppCore::init()
 
     QString migrationError;
     if (!mMigrationStore.open(dataRoot, &migrationError)) {
-        LogManager::instance()->error(QStringLiteral("Migration state prevents opening data: ") + migrationError);
-        emit startupFailed(migrationError);
-        return false;
+        if (migrationError == QStringLiteral("LEGACY_ROOT_CHOICE_REQUIRED") && legacyChoice) {
+            const auto choice = legacyChoice(mMigrationStore.legacyChoiceSummary());
+            if (!choice.has_value()) {
+                emit startupFailed(QStringLiteral("LEGACY_ROOT_CHOICE_CANCELLED"));
+                return false;
+            }
+            if (!mMigrationStore.resolveLegacyRoot(*choice, &migrationError)) {
+                emit startupFailed(migrationError.isEmpty() ? QStringLiteral("LEGACY_ROOT_RESOLUTION_FAILED") : migrationError);
+                return false;
+            }
+        } else {
+            LogManager::instance()->error(QStringLiteral("Migration state prevents opening data: ") + migrationError);
+            emit startupFailed(migrationError.isEmpty() ? QStringLiteral("STARTUP_MIGRATION_CHECK_FAILED") : migrationError);
+            return false;
+        }
     }
     dataRoot = mMigrationStore.activeRoot();
 
-    // 4. DatabaseManager
+    // 4. Validate the configured root independently of migration history.
+    // A missing database must never be silently recreated beside existing
+    // diaries or sync artifacts, even if all migration metadata was removed.
+    bool databaseExists = false;
+    if (!TransferData::validateStartupRoot(dataRoot, &databaseExists, &migrationError)) {
+        LogManager::instance()->error(QStringLiteral("Data validation prevents opening root: ") + migrationError);
+        emit startupFailed(migrationError.isEmpty() ? QStringLiteral("STARTUP_ROOT_VALIDATION_FAILED") : migrationError);
+        return false;
+    }
+    if (!databaseExists && mMigrationStore.requiresExistingDatabase()) {
+        emit startupFailed(QStringLiteral("COMMITTED_DATABASE_MISSING"));
+        return false;
+    }
+
     mDbMgr.reset(new DatabaseManager());
-    if (!mDbMgr->open(dataRoot + "/just_do.db")) {
+    const auto dbPath = dataRoot + "/just_do.db";
+    bool dbOpened = false;
+    if (databaseExists) {
+        dbOpened = mDbMgr->openExisting(dbPath);
+    } else {
+        // Avoid opening an unexpected path created after validation. Verify
+        // schema again with existing-only access after initial creation.
+        const QFileInfo current(dbPath);
+        if (!current.exists() && !current.isSymLink() && !current.isJunction())
+            dbOpened = mDbMgr->open(dbPath) && mDbMgr->openExisting(dbPath);
+    }
+    if (!dbOpened) {
         LogManager::instance()->error("数据库初始化失败");
-        emit startupFailed("数据库初始化失败");
+        emit startupFailed(databaseExists ? QStringLiteral("STARTUP_DATABASE_REOPEN_FAILED")
+                         : QStringLiteral("STARTUP_DATABASE_CREATE_FAILED"));
         return false;
     }
     LogManager::instance()->info("数据库初始化完成");
+
+    if (!mMigrationStore.markDatabaseInitialized(&migrationError)) {
+        mDbMgr->close();
+        emit startupFailed(migrationError.isEmpty() ? QStringLiteral("STARTUP_DATABASE_MARK_FAILED") : migrationError);
+        return false;
+    }
 
     // 5. FileManager
     mFileMgr.reset(new FileManager(dataRoot));
@@ -62,6 +107,7 @@ bool AppCore::init()
 
     // 6. DataManager
     mDataMgr.reset(new DataManager(mFileMgr.data(), mDbMgr.data()));
+    mMigrationStore.finishCleanup();
     mDataMgr->writeGate().restore(mMigrationStore.isLocked());
     LogManager::instance()->info("数据管理器初始化完成");
 

@@ -7,6 +7,8 @@
 #include <QStringList>
 #include <QLockFile>
 #include <QStandardPaths>
+#include <QEventLoop>
+#include <QUrl>
 #include "ui/security/AppAccessController.h"
 #ifdef Q_OS_WIN
 #include <windows.h>
@@ -14,7 +16,13 @@
 #include <QDate>
 #include <QQuickWindow>
 #include <QTimer>
+#include <QDebug>
 #include <QIcon>
+#include <QClipboard>
+#include <QSaveFile>
+#include <QImage>
+#include <QVariantMap>
+#include "ui/StartupErrorInfo.h"
 #include "core/AppCore.h"
 #include "core/DataManager.h"
 #include "service/ReportService.h"
@@ -51,6 +59,165 @@ static void debugMessageHandler(QtMsgType, const QMessageLogContext &, const QSt
     }
 }
 
+// Dedicated startup window: no diary models, service or HTTP listener exist yet.
+static QString qmlDirectory()
+{
+    QString dir = QCoreApplication::applicationDirPath() + "/qml";
+    if (!QDir(dir).exists())
+        dir = QCoreApplication::applicationDirPath() + "/../../src/ui/qml";
+    return dir;
+}
+
+// Before data/service initialization, render only a classified error code and
+// generic guidance. Never place real diary contents or filesystem paths here.
+static void showStartupFailure(const QString &error)
+{
+    const auto info = startupErrorInfo(error);
+    QQmlApplicationEngine engine;
+    const auto dir = qmlDirectory();
+    engine.addImportPath(dir);
+    engine.rootContext()->setContextProperty("startupFailure", QVariantMap{
+        {"title", info.title}, {"reason", info.reason}, {"impact", info.impact},
+        {"action", info.action}, {"code", info.code}});
+    engine.load(QUrl::fromLocalFile(dir + "/StartupFailure.qml"));
+    auto *window = engine.rootObjects().isEmpty() ? nullptr
+        : qobject_cast<QQuickWindow *>(engine.rootObjects().first());
+#ifdef JUSTDID_ISOLATED_ACCESS_TEST
+    const bool test = QCoreApplication::arguments().contains("--startup-error-ui-test");
+    if (test && !window) {
+        QFile log("startup-error-ui.txt");
+        if (log.open(QIODevice::WriteOnly)) log.write("FAIL startup-error-window\n");
+        return;
+    }
+#endif
+    if (window) {
+        QEventLoop loop;
+        QObject::connect(window, &QWindow::visibleChanged, &loop,
+                         [&](bool visible) { if (!visible) loop.quit(); });
+        QObject::connect(qApp, &QCoreApplication::aboutToQuit, &loop, &QEventLoop::quit);
+        window->setIcon(QIcon(":/app.ico"));
+        window->show();
+#ifdef JUSTDID_ISOLATED_ACCESS_TEST
+        if (test) {
+            QTimer::singleShot(0, window, [&] {
+                QSaveFile log("startup-error-ui.txt");
+                bool ok = log.open(QIODevice::WriteOnly);
+                auto check = [&](bool passed, const char *label) {
+                    log.write(passed ? "PASS " : "FAIL ");
+                    log.write(label); log.write("\n");
+                    ok = ok && passed;
+                };
+                QTest::qWait(400);
+                auto textMatches = [&](const char *name, const QString &text) {
+                    auto *item = window->findChild<QQuickItem *>(name);
+                    return item && item->isVisible() && item->property("text").toString() == text;
+                };
+                check(window->isVisible() && window->objectName() == "startupFailureWindow",
+                      "startup-error-window");
+                check(textMatches("startupFailureTitle", info.title), "specific-title");
+                check(textMatches("startupFailureReason", info.reason), "specific-reason");
+                check(textMatches("startupFailureImpact", info.impact), "specific-impact");
+                check(textMatches("startupFailureAction", info.action), "safe-next-steps");
+                check(textMatches("startupFailureCode", info.code), "technical-code");
+                check(!window->findChild<QObject *>("diaryContent"), "no-diary-content");
+                const QImage screenshot = window->grabWindow();
+                check(!screenshot.isNull() && screenshot.save("startup-error-ui.png"), "screenshot");
+                auto click = [&](const char *name) {
+                    auto *item = window->findChild<QQuickItem *>(name);
+                    if (!item || !item->isVisible() || !item->isEnabled()) return false;
+                    QTest::mouseClick(window, Qt::LeftButton, Qt::NoModifier,
+                                      item->mapToScene(item->boundingRect().center()).toPoint());
+                    QTest::qWait(100);
+                    return true;
+                };
+                check(click("copyStartupFailureCode")
+                      && QGuiApplication::clipboard()->text() == info.code, "copy-technical-code");
+                check(click("exitAfterStartupFailure") && !window->isVisible(), "close-window");
+                if (window->isVisible()) window->close();
+                log.write(ok ? "PASS all\n" : "FAIL overall\n");
+                log.commit();
+            });
+        }
+#endif
+        if (window->isVisible()) loop.exec();
+        return;
+    }
+#ifdef Q_OS_WIN
+    // Keep a useful native fallback if QML runtime/resources are unavailable.
+    const auto message = startupErrorText(info);
+    MessageBoxW(nullptr, reinterpret_cast<LPCWSTR>(message.utf16()), L"JustDid", MB_OK | MB_ICONWARNING);
+#endif
+}
+
+static std::optional<bool> chooseLegacyRoot(AppAccessController &access, const QString &summary)
+{
+    QQmlApplicationEngine engine;
+    const auto dir = qmlDirectory();
+    engine.addImportPath(dir);
+    engine.rootContext()->setContextProperty("appAccess", &access);
+    engine.rootContext()->setContextProperty("legacySummary", summary);
+    engine.load(QUrl::fromLocalFile(dir + "/LegacyRootChoice.qml"));
+    if (engine.rootObjects().isEmpty()) return std::nullopt;
+    auto *window = qobject_cast<QQuickWindow *>(engine.rootObjects().first());
+    if (!window) return std::nullopt;
+
+    QEventLoop loop;
+    QObject::connect(window, &QWindow::visibleChanged, &loop, [&](bool visible) {
+        if (!visible) loop.quit();
+    });
+    QObject::connect(qApp, &QCoreApplication::aboutToQuit, &loop, &QEventLoop::quit);
+    window->setIcon(QIcon(":/app.ico"));
+    access.attachWindow(window);
+    window->show();
+#ifdef JUSTDID_ISOLATED_ACCESS_TEST
+    const auto arguments = QCoreApplication::arguments();
+    if (arguments.contains("--legacy-ui-old") || arguments.contains("--legacy-ui-new")
+        || arguments.contains("--legacy-ui-cancel")) {
+        QTimer::singleShot(0, window, [&] {
+            QSaveFile log(QDir::current().absoluteFilePath("legacy-ui.txt"));
+            bool ok = log.open(QIODevice::WriteOnly);
+            auto check = [&](bool passed, const char *label) {
+                log.write(passed ? "PASS " : "FAIL ");
+                log.write(label); log.write("\n");
+                ok = ok && passed;
+                return passed;
+            };
+            auto click = [&](const char *name) {
+                auto *item = window->findChild<QQuickItem *>(name);
+                if (!item || !item->isVisible() || !item->isEnabled()) return false;
+                QTest::mouseClick(window, Qt::LeftButton, Qt::NoModifier,
+                                  item->mapToScene(item->boundingRect().center()).toPoint());
+                QTest::qWait(100);
+                return true;
+            };
+            QTest::qWait(250);
+            if (access.locked()) {
+                check(!window->findChild<QObject *>("legacySummaryLabel")
+                    && !window->findChild<QObject *>("useLegacyData"), "locked:no-data-or-choice");
+                const auto *ignored = window->findChild<QObject *>("unlockView");
+                check(ignored != nullptr, "locked:existing-unlock-view");
+                if (auto *password = window->findChild<QObject *>("unlockPassword")) {
+                    password->setProperty("text", "wrong");
+                    check(click("passwordUnlock") && access.locked(), "wrong-password");
+                    password->setProperty("text", "123456");
+                    check(click("passwordUnlock") && !access.locked(), "correct-password");
+                } else check(false, "password-field");
+            }
+            check(window->findChild<QObject *>("legacySummaryLabel") != nullptr, "unlocked:summary");
+            const char *name = arguments.contains("--legacy-ui-old") ? "useLegacyData"
+                : arguments.contains("--legacy-ui-new") ? "keepConfiguredData" : "cancelLegacyChoice";
+            if (ok) check(click(name), "clicked-real-choice-button");
+            else window->close();
+            log.commit();
+        });
+    }
+#endif
+    if (window->isVisible()) loop.exec();
+    const int selection = window->property("selection").toInt();
+    if (access.locked() || (selection != 0 && selection != 1)) return std::nullopt;
+    return selection == 1;
+}
+
 int main(int argc, char *argv[])
 {
     QGuiApplication app(argc, argv);
@@ -75,26 +242,45 @@ int main(int argc, char *argv[])
 #else
     const QString policyDir=QStandardPaths::writableLocation(QStandardPaths::GenericDataLocation)+"/JustDid";
 #endif
-    if(!QDir().mkpath(policyDir)) return -1;
+    if (!QDir().mkpath(policyDir)) {
+        showStartupFailure(QStringLiteral("STARTUP_POLICY_DIRECTORY_UNAVAILABLE"));
+        return -1;
+    }
     QLockFile uiInstance(policyDir+"/ui-session.lock");
     uiInstance.setStaleLockTime(0);
     if (!uiInstance.tryLock()) {
-#ifdef Q_OS_WIN
-        MessageBoxW(nullptr, uiInstance.error() == QLockFile::LockFailedError
-            ? L"JustDid \u5df2\u5728\u8fd0\u884c\uff0c\u8bf7\u5207\u6362\u5230\u5df2\u6709\u7684\u4e3b\u7a97\u53e3\u6216\u60ac\u6d6e\u7a97\u3002"
-            : L"\u65e0\u6cd5\u6253\u5f00\u5e94\u7528\u4f1a\u8bdd\uff0c\u8bf7\u68c0\u67e5\u672c\u673a\u914d\u7f6e\u662f\u5426\u53ef\u8bfb\u5199\u3002",
-            L"JustDid", MB_OK | MB_ICONINFORMATION);
-#endif
+        showStartupFailure(uiInstance.error() == QLockFile::LockFailedError
+            ? QStringLiteral("STARTUP_UI_INSTANCE_RUNNING")
+            : QStringLiteral("STARTUP_UI_LOCK_UNAVAILABLE"));
         return -1;
     }
     AppAccessController access(policyDir+"/access-v1.json");
     const auto uiAllowed=[&access]{return !access.locked();};
     // Initialize core
     auto *appCore = AppCore::instance();
-    if (!appCore->init()) {
+    QString startupError;
+    QObject::connect(appCore, &AppCore::startupFailed, &app,
+                     [&](const QString &error) { startupError = error; });
+    if (!appCore->init([&](const QString &summary) { return chooseLegacyRoot(access, summary); })) {
+#ifdef JUSTDID_ISOLATED_ACCESS_TEST
+        if (app.platformName() == "offscreen" || app.arguments().contains("--startup-error-ui-test")) {
+            QFile diagnostic("startup-error.txt");
+            if (diagnostic.open(QIODevice::WriteOnly)) diagnostic.write(startupError.toUtf8());
+            if (!app.arguments().contains("--startup-error-ui-test")) return -1;
+        }
+#endif
+        if (startupError != QStringLiteral("LEGACY_ROOT_CHOICE_CANCELLED"))
+            showStartupFailure(startupError);
         return -1;
     }
 
+#ifdef JUSTDID_ISOLATED_ACCESS_TEST
+    if (app.arguments().contains("--legacy-ui-old") || app.arguments().contains("--legacy-ui-new")
+        || app.arguments().contains("--legacy-ui-cancel")) {
+        appCore->shutdown();
+        return 0;
+    }
+#endif
     // Create service layer objects
     ReportService reportService(appCore->dataManager());
     reportService.setLocalAccessCheck(uiAllowed);
@@ -243,6 +429,21 @@ int main(int argc, char *argv[])
         return -1;
     }
 
+    // The notice is consumed only when a diary window is actually visible and
+    // authenticated. If a normal toast is already active, wait for it to finish.
+    const QString legacyNotice = QStringLiteral("\u65e7\u7248\u6570\u636e\u5df2\u81ea\u52a8\u8fc1\u79fb\u5230\u5f53\u524d\u6570\u636e\u76ee\u5f55\u3002");
+    bool legacyNoticeChecked = false;
+    auto showLegacyNotice = [&](QQuickWindow *window) {
+        if (legacyNoticeChecked || access.locked() || !window->isVisible()
+            || !window->findChild<QObject *>("diaryContent") || !toastVM.message().isEmpty()) return;
+        legacyNoticeChecked = true;
+        QString error;
+        if (appCore->migrationStore().takeAutomaticLegacyMigrationNotice(&error))
+            toastVM.showFor(legacyNotice, 3500);
+        else if (!error.isEmpty())
+            qWarning() << "Automatic legacy migration notice:" << error;
+    };
+
     // Set window background before showing to avoid black flash
     auto windows = engine.rootObjects();
     for (auto *obj : windows) {
@@ -251,6 +452,12 @@ int main(int argc, char *argv[])
             win->setIcon(QIcon(":/app.ico"));   // 窗口/任务栏图标（qrc 内嵌）
             win->setColor(QColor("#ffffff"));
             access.attachWindow(win);
+            const auto queueLegacyNotice = [&, win] {
+                QTimer::singleShot(0, win, [&, win] { showLegacyNotice(win); });
+            };
+            QObject::connect(win, &QWindow::visibleChanged, win, queueLegacyNotice);
+            QObject::connect(&access, &AppAccessController::lockedChanged, win, queueLegacyNotice);
+            QObject::connect(&toastVM, &ToastViewModel::messageChanged, win, queueLegacyNotice);
             // Show after one event loop cycle to ensure QML is fully rendered
             QTimer::singleShot(0, win, &QQuickWindow::show);
         }
@@ -258,6 +465,58 @@ int main(int argc, char *argv[])
 
 #ifdef JUSTDID_ISOLATED_ACCESS_TEST
     for(const auto &arg:app.arguments()) {
+        if (arg == "--legacy-auto-notice-check" || arg == "--legacy-auto-notice-absent") {
+            QTimer::singleShot(0, &app, [&, arg] {
+                QSaveFile log("legacy-auto-notice-ui.txt");
+                bool ok = log.open(QIODevice::WriteOnly);
+                auto check = [&](bool passed, const char *label) {
+                    log.write(passed ? "PASS " : "FAIL ");
+                    log.write(label); log.write("\n");
+                    ok = ok && passed;
+                };
+                auto *window = qobject_cast<QQuickWindow *>(engine.rootObjects().first());
+                const bool expected = arg == "--legacy-auto-notice-check";
+                QTest::qWait(300);
+                if (access.locked()) {
+                    check(toastVM.message().isEmpty() && !window->findChild<QObject *>("diaryContent"),
+                          "locked:notice-not-consumed-or-shown");
+                    auto *pwd = window->findChild<QObject *>("unlockPassword");
+                    auto *btn = window->findChild<QQuickItem *>("passwordUnlock");
+                    check(pwd && btn, "existing-unlock-controls");
+                    if (pwd && btn) {
+                        auto click = [&] {
+                            QTest::mouseClick(window, Qt::LeftButton, Qt::NoModifier,
+                                              btn->mapToScene(btn->boundingRect().center()).toPoint());
+                            QTest::qWait(300);
+                        };
+                        pwd->setProperty("text", "wrong");
+                        click();
+                        check(access.locked() && toastVM.message().isEmpty(), "wrong-password-no-notice");
+                        pwd->setProperty("text", "123456");
+                        click();
+                        check(!access.locked(), "correct-password");
+                    }
+                }
+                QTest::qWait(150);
+                auto *toast = window->findChild<QQuickItem *>("mainToast");
+                check(toast != nullptr, "existing-main-toast");
+                check(expected ? toastVM.message() == legacyNotice && toast && toast->isVisible()
+                               : toastVM.message().isEmpty() && toast && !toast->isVisible(),
+                      expected ? "automatic-migration-notice-visible" : "notice-not-repeated");
+                if (expected) {
+                    QTest::qWait(1200);
+                    check(toastVM.message() == legacyNotice, "automatic-notice-outlasts-normal-toast");
+                    QTest::qWait(2500);
+                    check(toastVM.message().isEmpty(), "automatic-notice-cleared");
+                }
+                toastVM.show("normal toast");
+                QTest::qWait(1200);
+                check(toastVM.message().isEmpty(), "normal-toast-duration-unchanged");
+                if (!log.commit()) ok = false;
+                app.exit(ok ? 0 : 1);
+            });
+            continue;
+        }
         if(arg!="--ui-first" && arg!="--ui-restart")continue;
         QTimer::singleShot(0,&app,[&,arg]{app.exit(checkUi(qobject_cast<QQuickWindow*>(engine.rootObjects().first()),
             access,connectionVM,backupVM,migrationVM,httpServer,reportService,arg.mid(5)));});

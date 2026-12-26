@@ -46,4 +46,5 @@ private:
     QString mId, mHash, mPhase, mMessage, mOutput;
     QVariantMap mSummary;
     QThread *mWorker = nullptr;
+    bool mActivationAttempted = false;
 };

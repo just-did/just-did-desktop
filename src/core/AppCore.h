@@ -2,6 +2,8 @@
 
 #include <QObject>
 #include <QScopedPointer>
+#include <functional>
+#include <optional>
 #include "MigrationStore.h"
 
 class ConfigManager;
@@ -16,7 +18,8 @@ class AppCore : public QObject
 public:
     static AppCore *instance();
 
-    bool init();
+    using LegacyChoice = std::function<std::optional<bool>(const QString &summary)>;
+    bool init(const LegacyChoice &legacyChoice = {});
     void shutdown();
 
     ConfigManager *configManager() const;

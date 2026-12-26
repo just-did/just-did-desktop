@@ -22,7 +22,12 @@ QString ToastViewModel::message() const
 
 void ToastViewModel::show(const QString &text)
 {
+    showFor(text, 1000);
+}
+
+void ToastViewModel::showFor(const QString &text, int milliseconds)
+{
     mMessage = text;
     emit messageChanged();
-    mTimer->start();  // 每次 show 重启 1 秒倒计时
+    mTimer->start(qMax(1, milliseconds));
 }

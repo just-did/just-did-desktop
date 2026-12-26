@@ -1,8 +1,10 @@
 #include "TransferData.h"
 #include "FileManager.h"
+#include "DatabaseManager.h"
 #include "common/Constants.h"
 
 #include <QDate>
+#include <QCryptographicHash>
 #include <QDir>
 #include <QFile>
 #include <QFileInfo>
@@ -20,9 +22,25 @@
 #include <QUuid>
 #include <algorithm>
 #include <limits>
+#ifdef Q_OS_WIN
+#include <qt_windows.h>
+#endif
 
 namespace TransferData {
 namespace {
+#ifdef Q_OS_WIN
+QString nativeLongPath(const QString &path)
+{
+    const auto native = QDir::toNativeSeparators(QFileInfo(path).absoluteFilePath());
+    const QString slash(QLatin1Char(92));
+    const auto prefix = slash + slash + "?" + slash;
+    if (native.startsWith(prefix)) return native;
+    if (native.startsWith(slash + slash))
+        return prefix + "UNC" + slash + native.mid(2);
+    return prefix + native;
+}
+#endif
+
 
 constexpr qint64 MaximumDayBytes = 64 * 1024 * 1024;
 constexpr qint64 MaximumMetadataBytes = 64 * 1024 * 1024;
@@ -43,7 +61,13 @@ bool fail(QString *error, const char *code)
 
 bool linked(const QFileInfo &info)
 {
-    return info.isSymLink() || info.isJunction();
+    if (info.isSymLink() || info.isJunction()) return true;
+#ifdef Q_OS_WIN
+    const auto native = nativeLongPath(info.absoluteFilePath());
+    const auto attrs = GetFileAttributesW(reinterpret_cast<LPCWSTR>(native.utf16()));
+    if (attrs != INVALID_FILE_ATTRIBUTES && (attrs & FILE_ATTRIBUTE_REPARSE_POINT)) return true;
+#endif
+    return false;
 }
 
 bool containsPath(const QString &parent, const QString &child)
@@ -225,6 +249,11 @@ bool loadActive(const QString &root, Index &days, Batches &batches, bool strictI
     Connection conn(database.absoluteFilePath(), true);
     if (!conn.db.isOpen()) return fail(error, "SOURCE_DB_UNAVAILABLE");
     QSqlQuery q(conn.db);
+    if (strictIndex) {
+        if (!q.exec(QStringLiteral("PRAGMA quick_check")) || !q.next()
+            || q.value(0).toString() != QStringLiteral("ok") || q.next())
+            return fail(error, "SOURCE_DB_INTEGRITY_FAILED");
+    }
     if (!q.exec(QStringLiteral("SELECT batch_id, dates, status FROM pc_batch_records")))
         return fail(error, "SYNC_STATE_UNKNOWN");
     while (q.next()) {
@@ -333,6 +362,131 @@ QStringList sortedDates(const QSet<QString> &dates)
     return result;
 }
 
+struct TreeEntry {
+    bool dir = false;
+    QByteArray hash;
+};
+using Tree = QMap<QString, TreeEntry>;
+
+bool inspectTree(const QString &root, Tree &tree, QString *error, const QString &rel = QStringLiteral("data"))
+{
+    const QFileInfo info(QDir(root).filePath(rel));
+    if (linked(info)) return fail(error, "UNSAFE_DATA_PATH");
+    if (!info.exists() && rel == QStringLiteral("data")) return true;
+    if (!info.isDir() || !info.isReadable()) return fail(error, "INVALID_DATA_PATH");
+    static const QRegularExpression temp(QStringLiteral("(?:\\.tmp(?:$|[-.])|\\.pending(?:$|[-.])|^.+-[0-9]{2}\\.txt$)"),
+        QRegularExpression::CaseInsensitiveOption);
+    const auto entries = QDir(info.absoluteFilePath()).entryInfoList(
+        QDir::AllEntries | QDir::Hidden | QDir::System | QDir::NoDotAndDotDot);
+    for (const auto &child : entries) {
+        const auto path = rel + '/' + child.fileName();
+        if (linked(child) || temp.match(child.fileName()).hasMatch())
+            return fail(error, "UNSAFE_OR_PENDING_DATA_ENTRY");
+        if (child.isDir()) {
+            tree.insert(path, {true, {}});
+            if (!inspectTree(root, tree, error, path)) return false;
+        } else {
+            QFile file(child.absoluteFilePath());
+            QCryptographicHash hash(QCryptographicHash::Sha256);
+            if (!child.isFile() || !file.open(QIODevice::ReadOnly) || !hash.addData(&file)
+                || !file.atEnd() || file.error() != QFileDevice::NoError || file.pos() != child.size())
+                return fail(error, "INVALID_DATA_PATH");
+            tree.insert(path, {false, hash.result()});
+        }
+    }
+    return true;
+}
+
+void field(QCryptographicHash &hash, const QByteArray &bytes)
+{
+    hash.addData(QByteArray::number(bytes.size()) + ':');
+    hash.addData(bytes);
+}
+
+QString logicalDigest(const Index &days, const Batches &batches, const Tree &tree, bool initialized = true)
+{
+    QCryptographicHash hash(QCryptographicHash::Sha256);
+    field(hash, initialized ? QByteArray("initialized") : QByteArray("empty"));
+    for (auto i = tree.cbegin(); i != tree.cend(); ++i) {
+        field(hash, i.key().toUtf8());
+        field(hash, i->dir ? QByteArray("dir") : QByteArray("file"));
+        field(hash, i->hash);
+    }
+    field(hash, QByteArray("index"));
+    for (const auto &day : days) {
+        field(hash, day.path.toUtf8());
+        field(hash, QByteArray::number(day.bytes));
+        field(hash, QByteArray::number(day.version));
+    }
+    field(hash, QByteArray("ledger"));
+    for (auto i = batches.cbegin(); i != batches.cend(); ++i) {
+        field(hash, i.key().toUtf8());
+        field(hash, sortedDates(i.value()).join(',').toUtf8());
+    }
+    return QString::fromLatin1(hash.result().toHex());
+}
+
+bool readDay(const QString &root, const Day &day, QList<DailyRecord> &records, QString *error)
+{
+    QByteArray bytes;
+    if (!readBytes(QDir(root).filePath(day.path), MaximumDayBytes, bytes)
+        || bytes.size() != day.bytes || !strictDay(bytes, records))
+        return fail(error, "INVALID_DAY_FILE");
+    return true;
+}
+
+bool inspectActive(const QString &root, Index &days, Batches &batches, Tree &tree,
+                   bool &initialized, QString *error)
+{
+    const QFileInfo info(root);
+    if (root.trimmed().isEmpty() || linked(info)) return fail(error, "INVALID_ROOT");
+    if (!info.exists()) {
+        initialized = false;
+        return !freshRoot(root).isEmpty() || fail(error, "INVALID_ROOT");
+    }
+    if (!info.isDir() || existingRoot(root).isEmpty()) return fail(error, "INVALID_ROOT");
+    if (!inspectTree(root, tree, error)) return false;
+    const QFileInfo database(QDir(root).filePath(QStringLiteral("just_do.db")));
+    initialized = database.exists();
+    if (linked(database)) return fail(error, "SOURCE_DB_UNAVAILABLE");
+    if (!initialized) {
+        if (!scanDays(root, days, error)) return false;
+        for (const auto *suffix : {"-wal", "-shm", "-journal"}) {
+            const QFileInfo side(database.absoluteFilePath() + QString::fromLatin1(suffix));
+            if (side.exists() || linked(side)) return fail(error, "SOURCE_DB_UNAVAILABLE");
+        }
+        return days.isEmpty() || fail(error, "INDEX_FILE_MISMATCH");
+    }
+    return loadActive(root, days, batches, true, error);
+}
+
+bool copyUnmanaged(const QString &source, const Tree &tree, const Index &managed,
+                   const QString &destination, QString *error)
+{
+    QSet<QString> managedNames;
+    for (const auto &day : managed) managedNames.insert(day.path);
+    for (auto i = tree.cbegin(); i != tree.cend(); ++i) {
+        const QString target = QDir(destination).filePath(i.key());
+        const QFileInfo existing(target);
+        if (linked(existing)) return fail(error, "UNMANAGED_FILE_CONFLICT");
+        if (i->dir) {
+            if (existing.exists() && !existing.isDir()) return fail(error, "UNMANAGED_FILE_CONFLICT");
+            if (!QDir().mkpath(target)) return fail(error, "STAGING_WRITE_FAILED");
+        } else if (!managedNames.contains(i.key())) {
+            if (!existing.exists() && (!QDir().mkpath(existing.absolutePath())
+                || !QFile::copy(QDir(source).filePath(i.key()), target)))
+                return fail(error, "STAGING_WRITE_FAILED");
+            QFile copied(target);
+            QCryptographicHash hash(QCryptographicHash::Sha256);
+            if (!QFileInfo(target).isFile() || !copied.open(QIODevice::ReadOnly)
+                || !hash.addData(&copied) || !copied.atEnd() || hash.result() != i->hash)
+                return fail(error, "UNMANAGED_FILE_CONFLICT");
+        }
+    }
+    return true;
+}
+
+
 bool writeIndex(const QString &root, const Index &days, const Batches &batches, QString *error)
 {
     Connection conn(QDir(root).filePath(QStringLiteral("just_do.db")), false);
@@ -368,6 +522,76 @@ bool writeIndex(const QString &root, const Index &days, const Batches &batches, 
     q.finish();
     return conn.db.commit() || fail(error, "CANDIDATE_DB_WRITE_FAILED");
 }
+
+// Startup may see the normal sync protocol mid-cover. Unlike migration
+// inspection, it must not reject a valid covering batch or erase its snapshots.
+bool scanStartupStaging(const QString &root, const QString &relative,
+                        QMap<QString, QPair<QString, QDate>> &snapshots,
+                        bool &temporary, QString *error)
+{
+    const QFileInfo info(QDir(root).filePath(relative));
+    if (linked(info)) return fail(error, "STARTUP_UNSAFE_DATA_PATH");
+    if (!info.exists() && relative == QStringLiteral("data")) return true;
+    if (!info.isDir() || !info.isReadable()) return fail(error, "STARTUP_UNSAFE_DATA_PATH");
+    static const QRegularExpression tmp(
+        QStringLiteral("^data/([0-9]{4})/([0-9]{2})/([0-9]{2})\\.txt\\.tmp$"),
+        QRegularExpression::CaseInsensitiveOption);
+    static const QRegularExpression snapshot(
+        QStringLiteral("^data/([0-9]{4})/([0-9]{2})/([A-Za-z0-9-]+)-([0-9]{2})\\.txt$"));
+    const auto entries = QDir(info.absoluteFilePath()).entryInfoList(
+        QDir::AllEntries | QDir::Hidden | QDir::System | QDir::NoDotAndDotDot);
+    for (const auto &child : entries) {
+        const QString path = relative + '/' + child.fileName();
+        if (linked(child)) return fail(error, "STARTUP_UNSAFE_DATA_PATH");
+        const auto tmpMatch = tmp.match(path);
+        const auto snapMatch = snapshot.match(path);
+        if (tmpMatch.hasMatch() || snapMatch.hasMatch()) {
+            const auto &match = tmpMatch.hasMatch() ? tmpMatch : snapMatch;
+            const QDate date(match.captured(1).toInt(), match.captured(2).toInt(),
+                             match.captured(tmpMatch.hasMatch() ? 3 : 4).toInt());
+            if (!child.isFile() || !date.isValid()) return fail(error, "STARTUP_INVALID_STAGING");
+            temporary = true;
+            if (snapMatch.hasMatch())
+                snapshots.insert(path, {snapMatch.captured(3), date});
+        } else if (child.isDir()) {
+            if (!scanStartupStaging(root, path, snapshots, temporary, error)) return false;
+        } else if (!child.isFile()) {
+            return fail(error, "STARTUP_UNSAFE_DATA_PATH");
+        }
+    }
+    return true;
+}
+
+bool startupSchema(QSqlDatabase &db, QString *error)
+{
+    struct Column { QString name, type; int notNull, pk; };
+    const auto check = [&](const QString &table, const QList<Column> &expected) {
+        QSqlQuery query(db);
+        if (!query.prepare(QStringLiteral("SELECT type FROM sqlite_master WHERE name=?"))
+            || (query.addBindValue(table), !query.exec()) || !query.next()
+            || query.value(0).toString() != QStringLiteral("table") || query.next())
+            return false;
+        if (!query.exec(QStringLiteral("PRAGMA table_info(") + table + ')')) return false;
+        qsizetype i = 0;
+        while (query.next()) {
+            if (i >= expected.size()) return false;
+            const auto &column = expected.at(i++);
+            if (query.value(1).toString() != column.name
+                || query.value(2).toString().trimmed().compare(column.type, Qt::CaseInsensitive) != 0
+                || query.value(3).toInt() != column.notNull || query.value(5).toInt() != column.pk)
+                return false;
+        }
+        return !query.lastError().isValid() && i == expected.size();
+    };
+    if (!check(QStringLiteral("pc_daliy_report_index"), {
+            {"year","INTEGER",1,1}, {"month","INTEGER",1,2}, {"day","INTEGER",1,3},
+            {"path","TEXT",1,0}, {"file_size","INTEGER",1,0}, {"version","INTEGER",1,0}})
+        || !check(QStringLiteral("pc_batch_records"), {
+            {"batch_id","TEXT",0,1}, {"dates","TEXT",1,0}, {"status","TEXT",1,0}}))
+        return fail(error, "STARTUP_SCHEMA_INVALID");
+    return true;
+}
+
 
 } // namespace
 
@@ -413,6 +637,276 @@ bool createSnapshot(const QString &activeRoot, const QString &freshSnapshotRoot,
     return true;
 }
 
+bool validateRecoveryDayFile(const QString &path, qint64 *size, QString *error)
+{
+    if (error) error->clear();
+    if (size) *size = 0;
+    QByteArray bytes;
+    QList<DailyRecord> records;
+    if (path.trimmed().isEmpty() || !readBytes(path, MaximumDayBytes, bytes) || !strictDay(bytes, records))
+        return fail(error, "STARTUP_INVALID_RECOVERY_DAY");
+    if (size) *size = bytes.size();
+    return true;
+}
+
+bool validateStartupRoot(const QString &root, bool *databaseExists, QString *error)
+{
+    if (error) error->clear();
+    if (databaseExists) *databaseExists = false;
+    const QFileInfo rootInfo(root);
+    if (root.trimmed().isEmpty() || linked(rootInfo)) return fail(error, "STARTUP_ROOT_INVALID");
+    if (!rootInfo.exists())
+        return !freshRoot(root).isEmpty() || fail(error, "STARTUP_ROOT_INVALID");
+    if (!rootInfo.isDir() || existingRoot(root).isEmpty())
+        return fail(error, "STARTUP_ROOT_INVALID");
+
+    Index days;
+    QMap<QString, QPair<QString, QDate>> snapshots;
+    bool temporary = false;
+    if (!scanDays(root, days, error) || !scanStartupStaging(root, "data", snapshots, temporary, error))
+        return false;
+    for (const auto &day : days) {
+        QList<DailyRecord> records;
+        if (!readDay(root, day, records, error)) return false;
+    }
+    const QFileInfo database(QDir(root).filePath(QStringLiteral("just_do.db")));
+    if (linked(database) || (database.exists() && !database.isFile()))
+        return fail(error, "STARTUP_DATABASE_INVALID");
+    for (const auto *suffix : {"-wal", "-shm", "-journal"}) {
+        const QFileInfo side(database.absoluteFilePath() + QString::fromLatin1(suffix));
+        if (linked(side) || (side.exists() && (!side.isFile() || !database.exists())))
+            return fail(error, "STARTUP_DATABASE_INVALID");
+    }
+    if (!database.exists()) {
+        // An empty or never initialized root is safe. Never let normal startup
+        // silently create a new DB over diary or app-owned recovery artifacts.
+        return (days.isEmpty() && !temporary) || fail(error, "STARTUP_DATABASE_MISSING");
+    }
+    Connection conn(database.absoluteFilePath(), true);
+    if (!conn.db.isOpen()) return fail(error, "STARTUP_DATABASE_OPEN_FAILED");
+    if (!startupSchema(conn.db, error)) return false;
+    QSqlQuery q(conn.db);
+    if (!q.exec(QStringLiteral("PRAGMA quick_check")) || !q.next()
+        || q.value(0).toString() != QStringLiteral("ok") || q.next())
+        return fail(error, "STARTUP_DATABASE_CORRUPT");
+
+    QSet<QString> batchIds;
+    QMap<QString, QSet<QDate>> covering;
+    QSet<QDate> pendingDates;
+    if (!q.exec(QStringLiteral("SELECT batch_id, dates, status FROM pc_batch_records")))
+        return fail(error, "STARTUP_BATCH_READ_FAILED");
+    while (q.next()) {
+        const QString id = q.value(0).toString(), status = q.value(2).toString();
+        const bool pending = status == QString::fromUtf8(Constants::BATCH_STATUS_COVERING);
+        if (!validBatchId(id) || batchIds.contains(id) || q.value(1).isNull()
+            || (!pending && status != QString::fromUtf8(Constants::BATCH_STATUS_DONE)))
+            return fail(error, "STARTUP_BATCH_INVALID");
+        batchIds.insert(id);
+        QSet<QDate> dates;
+        const QString raw = q.value(1).toString();
+        if (!raw.isEmpty()) {
+            for (const QString &value : raw.split(',')) {
+                if (!validBatchDate(value)) return fail(error, "STARTUP_BATCH_INVALID");
+                const auto date = QDate::fromString(value, QStringLiteral("yyyyMMdd"));
+                if (dates.contains(date)) return fail(error, "STARTUP_BATCH_INVALID");
+                dates.insert(date);
+            }
+        }
+        if (pending) {
+            if (dates.isEmpty()) return fail(error, "STARTUP_BATCH_INVALID");
+            if (pendingDates.intersects(dates)) return fail(error, "STARTUP_BATCH_OVERLAP");
+            covering.insert(id, dates);
+            pendingDates.unite(dates);
+        }
+    }
+    if (q.lastError().isValid()) return fail(error, "STARTUP_BATCH_READ_FAILED");
+
+    // A present snapshot in a confirmed COVERING batch will be renamed into
+    // place by recovery, so validate it before letting that code consume it.
+    QMap<QString, QSet<QDate>> presentSnapshots;
+    for (auto i = snapshots.cbegin(); i != snapshots.cend(); ++i) {
+        const auto batch = covering.constFind(i->first);
+        if (batch == covering.cend() || !batch->contains(i->second)) continue;
+        QByteArray bytes;
+        QList<DailyRecord> records;
+        if (!readBytes(QDir(root).filePath(i.key()), MaximumDayBytes, bytes) || !strictDay(bytes, records))
+            return fail(error, "STARTUP_INVALID_STAGING");
+        presentSnapshots[i->first].insert(i->second);
+    }
+    // Every covering date must still have its own snapshot, or a formal
+    // file from an already completed rename. Neither file means lost data,
+    // not a normal rename/DB update crash window.
+    for (auto i = covering.cbegin(); i != covering.cend(); ++i)
+        for (const auto &date : i.value())
+            if (!days.contains(date) && !presentSnapshots.value(i.key()).contains(date))
+                return fail(error, "STARTUP_COVERING_DATA_MISSING");
+
+    QSet<QDate> indexed;
+    if (!q.exec(QStringLiteral("SELECT year, month, day, path, file_size, version,"
+                               "typeof(year), typeof(month), typeof(day), typeof(file_size), typeof(version)"
+                               " FROM pc_daliy_report_index")))
+        return fail(error, "STARTUP_INDEX_READ_FAILED");
+    while (q.next()) {
+        bool yOk, mOk, dOk, sizeOk, versionOk;
+        const int year = q.value(0).toInt(&yOk), month = q.value(1).toInt(&mOk), day = q.value(2).toInt(&dOk);
+        const auto size = q.value(4).toLongLong(&sizeOk);
+        const auto version = q.value(5).toInt(&versionOk);
+        for (int column = 6; column <= 10; ++column)
+            if (q.value(column).toString() != QStringLiteral("integer"))
+                return fail(error, "STARTUP_INDEX_INVALID");
+        const QDate date(year, month, day);
+        if (!yOk || !mOk || !dOk || !sizeOk || !versionOk || !date.isValid() || indexed.contains(date)
+            || size < 0 || size > MaximumDayBytes || version < 1
+            || QDir::fromNativeSeparators(q.value(3).toString()) != dayPath(date))
+            return fail(error, "STARTUP_INDEX_INVALID");
+        indexed.insert(date);
+        const auto actual = days.constFind(date);
+        if (!pendingDates.contains(date) && (actual == days.cend() || actual->bytes != size))
+            return fail(error, "STARTUP_INDEX_FILE_MISMATCH");
+    }
+    if (q.lastError().isValid()) return fail(error, "STARTUP_INDEX_READ_FAILED");
+    for (auto i = days.cbegin(); i != days.cend(); ++i)
+        if (!pendingDates.contains(i.key()) && !indexed.contains(i.key()))
+            return fail(error, "STARTUP_INDEX_FILE_MISMATCH");
+    if (databaseExists) *databaseExists = true;
+    return true;
+}
+
+
+bool inspectRoot(const QString &root, RootInfo *info, QString *error)
+{
+    if (error) error->clear();
+    if (info) *info = {};
+    Index days;
+    Batches batches;
+    Tree tree;
+    bool initialized = false;
+    if (!inspectActive(root, days, batches, tree, initialized, error)) return false;
+    RootInfo result;
+    for (const Day &day : days) {
+        QList<DailyRecord> records;
+        if (!readDay(root, day, records, error)) return false;
+        result.records += records.size();
+        if (!records.isEmpty()) ++result.days;
+    }
+    QSet<QString> managed;
+    for (const auto &day : days) managed.insert(day.path);
+    for (auto i = tree.cbegin(); i != tree.cend(); ++i) {
+        if (!i->dir && !managed.contains(i.key())) {
+            result.hasUnmanagedFiles = true;
+            break;
+        }
+    }
+    result.digest = logicalDigest(days, batches, tree, initialized);
+    if (info) *info = result;
+    return true;
+}
+
+bool analyzeImport(const QString &activeRoot, const QString &snapshotRoot,
+                   Preview *preview, QString *error)
+{
+    if (error) error->clear();
+    if (preview) *preview = {};
+    const auto active = existingRoot(activeRoot), snapshot = existingRoot(snapshotRoot);
+    if (active.isEmpty() || snapshot.isEmpty() || !disjoint(active, snapshot))
+        return fail(error, "INVALID_ROOT");
+    Index base, incoming;
+    Batches batches, otherBatches;
+    Tree activeTree, incomingTree;
+    bool initialized = false;
+    if (!inspectActive(active, base, batches, activeTree, initialized, error)
+        || !loadSnapshot(snapshot, incoming, otherBatches, error)
+        || !inspectTree(snapshot, incomingTree, error)) return false;
+    if (!initialized) return fail(error, "SOURCE_DB_UNAVAILABLE");
+    Preview result;
+    result.activeDigest = logicalDigest(base, batches, activeTree);
+    result.snapshotDigest = logicalDigest(incoming, otherBatches, incomingTree);
+    for (auto i = otherBatches.cbegin(); i != otherBatches.cend(); ++i)
+        if (batches.contains(i.key())) ++result.counts.overlappingBatches;
+    Index dates = base;
+    for (auto i = incoming.cbegin(); i != incoming.cend(); ++i)
+        if (!dates.contains(i.key())) dates.insert(i.key(), i.value());
+    for (auto i = dates.cbegin(); i != dates.cend(); ++i) {
+        const auto oldDay = base.constFind(i.key()), newDay = incoming.constFind(i.key());
+        QList<DailyRecord> oldRecords, newRecords;
+        if (oldDay != base.cend() && !readDay(active, *oldDay, oldRecords, error)) return false;
+        if (newDay != incoming.cend() && !readDay(snapshot, *newDay, newRecords, error)) return false;
+        result.counts.existing += oldRecords.size();
+        result.counts.added += newRecords.size();
+        if (!oldRecords.isEmpty() && !newRecords.isEmpty()) ++result.overlappingDays;
+        if (!newRecords.isEmpty()) {
+            ++result.counts.affectedDays;
+            if (oldDay != base.cend() && oldDay->version == std::numeric_limits<int>::max())
+                return fail(error, "INDEX_VERSION_EXHAUSTED");
+            const auto a = serializeOrdered(oldRecords).size(), b = serializeOrdered(newRecords).size();
+            if (a + b + (a && b ? 1 : 0) > MaximumDayBytes) return fail(error, "DAY_TOO_LARGE");
+        }
+    }
+    result.counts.total = result.counts.existing + result.counts.added;
+    if (preview) *preview = result;
+    return true;
+}
+
+bool stageRootCopy(const QString &sourceRoot, const QString &configuredRoot,
+                   const QString &stageRoot, QString *error)
+{
+    if (error) error->clear();
+    const auto source = existingRoot(sourceRoot), stage = freshRoot(stageRoot);
+    const auto configured = QFileInfo(configuredRoot).exists()
+        ? existingRoot(configuredRoot) : freshRoot(configuredRoot);
+    if (source.isEmpty() || configured.isEmpty() || stage.isEmpty()
+        || !disjoint(source, configured) || !disjoint(source, stage) || !disjoint(configured, stage))
+        return fail(error, "INVALID_ROOT");
+    Index sourceDays, configDays;
+    Batches sourceBatches, configBatches;
+    Tree sourceTree, configTree;
+    bool sourceInit = false, configInit = false;
+    if (!inspectActive(source, sourceDays, sourceBatches, sourceTree, sourceInit, error)
+        || !inspectActive(configured, configDays, configBatches, configTree, configInit, error))
+        return false;
+    if (!sourceInit) return fail(error, "SOURCE_DB_UNAVAILABLE");
+    for (const auto &day : sourceDays) {
+        QList<DailyRecord> records;
+        if (!readDay(source, day, records, error)) return false;
+    }
+    for (const auto &day : configDays) {
+        QList<DailyRecord> records;
+        if (!readDay(configured, day, records, error)) return false;
+    }
+    if (!QDir().mkpath(QDir(stage).filePath(QStringLiteral("data"))))
+        return fail(error, "STAGING_WRITE_FAILED");
+    if (!copyUnmanaged(source, sourceTree, Index{}, stage, error)
+        || !copyUnmanaged(configured, configTree, configDays, stage, error)) return false;
+    const auto db = QDir(source).filePath(QStringLiteral("just_do.db"));
+    // Read-only inspection of a WAL database can leave WAL/SHM companions.
+    // Re-checkpoint and close before copying the authoritative single DB file.
+    if (!DatabaseManager::checkpointExisting(db, error)) return false;
+    for (const auto *suffix : {"-wal", "-shm", "-journal"}) {
+        const QFileInfo side(db + QString::fromLatin1(suffix));
+        if (side.exists() || linked(side)) return fail(error, "SOURCE_DB_NOT_CLOSED");
+    }
+    const auto stagedDb = QDir(stage).filePath(QStringLiteral("just_do.db"));
+    if (!QFile::copy(db, stagedDb))
+        return fail(error, "STAGING_WRITE_FAILED");
+    // Only the staged copy changes journal mode, preventing validation from
+    // creating WAL companions when the replacement engine moves a single DB.
+    {
+        Connection conn(stagedDb, false);
+        if (!conn.db.isOpen()) return fail(error, "STAGING_DB_OPEN_FAILED");
+        QSqlQuery query(conn.db);
+        if (!query.exec(QStringLiteral("PRAGMA journal_mode=DELETE")) || !query.next()
+            || query.value(0).toString().compare(QStringLiteral("delete"), Qt::CaseInsensitive) != 0)
+            return fail(error, "STAGING_DB_JOURNAL_FAILED");
+        query.finish();
+    }
+    for (const auto *suffix : {"-wal", "-shm", "-journal"}) {
+        const QFileInfo side(stagedDb + QString::fromLatin1(suffix));
+        if (side.exists() || linked(side)) return fail(error, "STAGING_DB_NOT_CLOSED");
+    }
+    return validateCandidate(stage, error);
+}
+
+
 bool buildCandidate(const QString &activeRoot, const QString &verifiedSnapshotRoot,
                     const QString &freshCandidateRoot, Counts *counts, QString *error)
 {
@@ -426,9 +920,10 @@ bool buildCandidate(const QString &activeRoot, const QString &verifiedSnapshotRo
         return fail(error, "INVALID_ROOT");
     Index base, incoming, result;
     Batches batches, otherBatches;
-    if (!loadActive(active, base, batches, false, error)
+    if (!loadActive(active, base, batches, true, error)
         || !loadSnapshot(snapshot, incoming, otherBatches, error)) return false;
-    if (!QDir().mkpath(candidate)) return fail(error, "STAGING_WRITE_FAILED");
+    Tree existingTree; if (!inspectTree(active, existingTree, error)) return false;
+    if (!QDir().mkpath(QDir(candidate).filePath(QStringLiteral("data")))) return fail(error, "STAGING_WRITE_FAILED");
     Counts summary;
     for (auto i = otherBatches.cbegin(); i != otherBatches.cend(); ++i) {
         if (batches.contains(i.key())) ++summary.overlappingBatches;
@@ -479,7 +974,8 @@ bool buildCandidate(const QString &activeRoot, const QString &verifiedSnapshotRo
         result.insert(i.key(), {path, encoded.size(), version});
     }
     summary.total = summary.existing + summary.added;
-    if (!writeIndex(candidate, result, batches, error) || !validateCandidate(candidate, error))
+    if (!copyUnmanaged(active, existingTree, base, candidate, error)
+        || !writeIndex(candidate, result, batches, error) || !validateCandidate(candidate, error))
         return false;
     if (counts) *counts = summary;
     return true;

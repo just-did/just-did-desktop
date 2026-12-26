@@ -38,7 +38,7 @@ public:
     // 是否存在「覆盖中」批次（SQL 异常视为 false）
     bool hasPendingBatches();
     MigrationWriteGate &writeGate() { return mWriteGate; }
-    bool activateMigrationRoot(const QString &candidateRoot, const std::function<bool()> &commit);
+    bool activateMigrationRoot(const QString &baseRoot, const std::function<bool()> &commit);
     QList<DailyRecord> getDailyRecords(int year, int month, int day);
 
     // Management
@@ -59,6 +59,8 @@ signals:
     void dataChanged(int year, int month, int day);
 
 private:
+    bool mRootUsable = true;
+    bool mCheckpointComplete = false;
     MigrationWriteGate mWriteGate;
     FileManager *mFileMgr;
     DatabaseManager *mDbMgr;

@@ -237,16 +237,59 @@ static int testNetworkLifecycle(const QString &root)
         CHECK(downloaded.code == 200 && downloaded.pinned && downloaded.partHash == part.sha256);
         CHECK(callMigration(qrB, "PUT", "imports", route, downloaded.body, {}, downloaded.partHash).code == 201);
     }
-    CHECK(callMigration(qrA, "POST", "exports", "receipt", finishBody).code == 200);
+    const auto sourceTemporary = stores[0].taskDir(manifest.exportId);
+    CHECK(QFileInfo::exists(sourceTemporary));
+    const auto delivered = callMigration(qrA, "POST", "exports", "receipt", finishBody);
+    CHECK(delivered.code == 200);
     CHECK(source.state() == "EXPORT_DELIVERED" && !source.locked());
+    CHECK(!QFileInfo::exists(sourceTemporary));
+    CHECK(!stores[0].exportReceipt(manifest.exportId).isEmpty());
+    const auto replayed = callMigration(qrA, "POST", "exports", "receipt", finishBody);
+    CHECK(replayed.code == 200 && replayed.body == delivered.body);
+    CHECK(callMigration(qrA, "GET", "exports", "manifest").code == 409);
+    CHECK(callMigration(qrA, "GET", "exports", "parts/0").code == 409);
+    // The delivered source session still has a stale in-memory task. Another
+    // operation now owns the gate; cancel must not clear that newer task.
+    {
+        LocalBackup local(stores[0], dataA, dbA);
+        const auto zip = QDir(root).filePath("stale-export-local-backup.zip");
+        local.exportTo(QUrl::fromLocalFile(zip));
+        CHECK(local.locked() && dataA.writeGate().locked());
+        const auto activeTask = stores[0].task();
+        CHECK(activeTask.value("role").toString() == "local-export");
+        source.cancel();
+        CHECK(stores[0].task() == activeTask && local.locked() && dataA.writeGate().locked());
+        CHECK(dataA.addRecord(2026, 12, 1, "08:11", "must remain blocked") == ErrorCode::MigrationInProgress);
+        CHECK(waitLocal(local) && local.phase() == "exported" && QFileInfo::exists(zip));
+        CHECK(!dataA.writeGate().locked() && source.state() == "EXPORT_DELIVERED");
+    }
     CHECK(callMigration(qrB, "POST", "imports", "finish", finishBody).code == 202);
     CHECK(waitFor([&] { return target.state() == "PREVIEW_READY"; }) && target.locked());
+    const auto qrTask = stores[1].task().value("taskId").toString();
+    const auto qrCandidate = stores[1].candidateRoot(qrTask);
+    const auto qrTemporary = stores[1].taskDir(qrTask);
+    CHECK(!QFileInfo::exists(qrCandidate));
+    const auto qrArchive = QDir(qrTemporary).filePath(stores[1].task().value("archive").toString());
+    CHECK(QFileInfo(qrArchive).isFile());
+    CHECK(QFileInfo(qrArchive).size() == manifest.archiveBytes);
+    CHECK(dataB.getDailyRecords(2026, 12, 1).size() == 1);
     CHECK(waitFor([&] {
         if (target.serviceRunning()) target.stopService();
         return !target.serviceRunning();
     }) && qrB.isEmpty() && target.locked());
     target.confirmImport();
     CHECK(waitFor([&] { return target.state() == "COMPLETED"; }) && !target.locked());
+    CHECK(stores[1].activeRoot() == b);
+    CHECK(dataB.getDailyRecords(2026, 12, 1).size() == 2);
+    CHECK(!QFileInfo::exists(qrCandidate) && !QFileInfo::exists(qrTemporary) && !QFileInfo::exists(qrArchive));
+    for (const auto &store : stores) {
+        for (const auto &name : {"tasks", "replacement"}) {
+            const QDir transient(QDir(store.stateDir()).filePath(name));
+            CHECK(transient.entryList(QDir::AllEntries | QDir::NoDotAndDotDot | QDir::Hidden | QDir::System).isEmpty());
+        }
+    }
+    target.confirmImport();
+    CHECK(dataB.getDailyRecords(2026, 12, 1).size() == 2);
     CHECK(!target.serviceRunning() && qrB.isEmpty());
     target.renewPairing();
     CHECK(target.serviceRunning() && qrB.value("role").toString() == "receipt");
@@ -260,6 +303,104 @@ static int testNetworkLifecycle(const QString &root)
     CHECK(target.serviceRunning() && address(qrB) == "127.0.0.1");
     return 0;
 }
+static int testReceiptHistoryRemoval() {
+    QTemporaryDir fixture;
+    CHECK(fixture.isValid());
+    const auto a=fixture.filePath("source"), b=fixture.filePath("target");
+    CHECK(QDir().mkpath(a) && QDir().mkpath(b));
+    const QVariantMap primary{{"interfaceName","wifi"},{"address","127.0.0.1"},{"label","Wi-Fi"}};
+    auto networks=[&]{ return QVariantList{primary}; };
+    QByteArray raw,digest,finish;
+    QList<QByteArray> packets;
+    MigrationPackage::Manifest manifest;
+    QString sourceDir;
+    {
+        MigrationStore store;
+        CHECK(store.open(a));
+        sourceDir=store.stateDir();
+        DatabaseManager db; CHECK(db.open(QDir(a).filePath("just_do.db")));
+        FileManager files(a); DataManager data(&files,&db);
+        CHECK(data.addRecord(2026,12,1,"08:10","synthetic source")==ErrorCode::Success);
+        QJsonObject qr;
+        MigrationSession exporter(store,data,db,[&](const QString&s){qr=QJsonDocument::fromJson(s.toUtf8()).object();},nullptr,networks);
+        exporter.startExport();
+        CHECK(waitFor([&]{return exporter.serviceRunning();}));
+        const auto r=callMigration(qr,"GET","exports","manifest");
+        CHECK(r.code==200 && r.pinned);
+        raw=r.body; digest=MigrationPackage::manifestHash(raw);
+        CHECK(MigrationPackage::parseManifest(raw,manifest));
+        for (const auto &part : manifest.parts) {
+            const auto dl=callMigration(qr,"GET","exports",QString("parts/%1").arg(part.index));
+            CHECK(dl.code==200 && dl.pinned && dl.partHash==part.sha256);
+            packets.append(dl.body);
+        }
+        finish=QJsonDocument(QJsonObject{{"manifestHash",QString::fromLatin1(digest)}}).toJson(QJsonDocument::Compact);
+        const auto one=callMigration(qr,"POST","exports","receipt",finish);
+        CHECK(one.code==200 && one.pinned);
+        CHECK(!store.exportReceipt(manifest.exportId).isEmpty());
+        const auto again=callMigration(qr,"POST","exports","receipt",finish);
+        CHECK(again.code==200 && again.body==one.body);
+        CHECK(QFile::remove(QDir(sourceDir).filePath("export-receipts/"+manifest.exportId+".json")));
+        const auto lost=callMigration(qr,"POST","exports","receipt",finish);
+        std::printf("SOURCE_RECEIPT_REMOVED repeat_http=%d state=%s records=%lld\n",lost.code,exporter.state().toUtf8().constData(),(long long)data.getDailyRecords(2026,12,1).size());
+        CHECK(lost.code!=200 && data.getDailyRecords(2026,12,1).size()==1);
+    }
+    QString targetDir;
+    QByteArray originalReceipt;
+    auto import=[&](const char *label,int expectedBefore,int expectedManifest,int expectedAfter,bool expectLastReceipt)->int {
+        MigrationStore store;
+        QString error;
+        CHECK(store.open(b,&error));
+        targetDir=store.stateDir();
+        DatabaseManager db; CHECK(db.open(QDir(b).filePath("just_do.db")));
+        FileManager files(b); DataManager data(&files,&db);
+        if(expectedBefore==0) CHECK(data.addRecord(2026,12,1,"08:10","synthetic target")==ErrorCode::Success);
+        int before=data.getDailyRecords(2026,12,1).size();
+        CHECK(before==(expectedBefore==0?1:expectedBefore));
+        auto prev=store.lastImportReceipt(&error);
+        std::printf("%s started records=%d lastReceipt=%d error=%s base=%d\n",label,before,!prev.isEmpty(),error.toUtf8().constData(),store.activeRoot()==b);
+        CHECK((!prev.isEmpty())==expectLastReceipt && error.isEmpty() && store.activeRoot()==b);
+        QJsonObject qr;
+        MigrationSession session(store,data,db,[&](const QString&s){qr=QJsonDocument::fromJson(s.toUtf8()).object();},nullptr,networks);
+        if (!expectLastReceipt) {
+            CHECK(session.state().isEmpty() && session.qrImage().isEmpty() && !session.serviceRunning());
+        }
+        session.startImport(); CHECK(waitFor([&]{return session.serviceRunning();}));
+        const auto replayTask = store.taskDir(store.task().value("taskId").toString());
+        CHECK(QFileInfo::exists(replayTask));
+        const auto mr=callMigration(qr,"PUT","imports","manifest",raw,digest);
+        std::printf("%s manifest_http=%d pinned=%d\n",label,mr.code,mr.pinned);
+        CHECK(mr.code==expectedManifest && mr.pinned);
+        if (expectedManifest==200) CHECK(!QFileInfo::exists(replayTask));
+        if(expectedManifest==201) {
+            for(const auto &part:manifest.parts) {
+                const auto put=callMigration(qr,"PUT","imports",QString("parts/%1").arg(part.index),packets[part.index],{},part.sha256);
+                CHECK(put.code==201 && put.pinned);
+            }
+            CHECK(callMigration(qr,"POST","imports","finish",finish).code==202);
+            CHECK(waitFor([&]{return session.state()=="PREVIEW_READY";}));
+            session.confirmImport();
+            CHECK(waitFor([&]{return session.state()=="COMPLETED";}));
+        }
+        const auto receipt=QJsonDocument(store.receipt(manifest.exportId,&error)).toJson(QJsonDocument::Compact);
+        int after=data.getDailyRecords(2026,12,1).size();
+        std::printf("%s final=%s records=%d receipt=%d error=%s\n",label,session.state().toUtf8().constData(),after,receipt!="{}",error.toUtf8().constData());
+        CHECK(after==expectedAfter && receipt!="{}" && !session.locked());
+        if(expectedBefore==0) originalReceipt=receipt;
+        else if(expectedManifest==200) CHECK(receipt==originalReceipt);
+        return 0;
+    };
+    CHECK(import("FIRST",0,201,2,false)==0);
+    CHECK(import("CONTROL",2,200,2,true)==0);
+    CHECK(QFile::remove(QDir(targetDir).filePath("receipts/"+manifest.exportId+".json")));
+    CHECK(import("RECEIPT_REMOVED",2,201,3,false)==0);
+    CHECK(QFileInfo(targetDir).canonicalFilePath().startsWith(
+        QFileInfo(fixture.path()).canonicalFilePath() + '/'));
+    CHECK(QDir(targetDir).removeRecursively()); // ONLY our QTemporaryDir fixture
+    CHECK(import("STATE_REMOVED",3,201,4,false)==0);
+    return 0;
+}
+
 #endif
 
 int main(int argc, char **argv)
@@ -288,6 +429,7 @@ int main(int argc, char **argv)
 #ifdef Q_OS_WIN
     CHECK(testSyncNetworkLifecycle(fixture.path()) == 0);
     CHECK(testNetworkLifecycle(fixture.path()) == 0);
+    CHECK(testReceiptHistoryRemoval() == 0);
 #endif
     const auto a = fixture.filePath("a"), b = fixture.filePath("b");
     const auto date = QDate(2026, 12, 1);
@@ -374,14 +516,28 @@ int main(int argc, char **argv)
         CHECK(importer.summary().value("existing").toInt() == 1);
         CHECK(importer.summary().value("added").toInt() == 1);
         CHECK(!data.clearDate(date.year(), date.month(), date.day()));
+        const auto canceledId = store.task().value("taskId").toString();
+        CHECK(!QFileInfo::exists(store.candidateRoot(canceledId)));
+        CHECK(QFileInfo::exists(QDir(store.taskDir(canceledId)).filePath("input.zip")));
         importer.cancel();
+        CHECK(!QFileInfo::exists(store.taskDir(canceledId)));
+        CHECK(data.getDailyRecords(date.year(), date.month(), date.day()).size() == 1);
+        CHECK(QFileInfo::exists(backup));
         CHECK(!importer.locked() && store.activeRoot() == target);
         importer.previewImport(QUrl::fromLocalFile(backup));
         CHECK(waitLocal(importer) && importer.phase() == "preview");
+        const auto importedId = store.task().value("taskId").toString();
+        const auto importedCandidate = store.candidateRoot(importedId);
+        const auto importedTemporary = store.taskDir(importedId);
+        CHECK(!QFileInfo::exists(importedCandidate));
+        CHECK(QFileInfo::exists(QDir(importedTemporary).filePath("input.zip")));
+        CHECK(data.getDailyRecords(date.year(), date.month(), date.day()).size() == 1);
         importer.confirmImport();
         CHECK(waitLocal(importer) && importer.phase() == "imported" && !importer.locked());
-        CHECK(store.activeRoot() != target && store.lastImportReceipt(&error).isEmpty() && error.isEmpty());
-        CHECK(FileManager(target).readDailyFile(date.year(), date.month(), date.day()).size() == 1);
+        CHECK(store.activeRoot() == target && store.lastImportReceipt(&error).isEmpty() && error.isEmpty());
+        CHECK(!QFileInfo::exists(importedCandidate) && !QFileInfo::exists(importedTemporary));
+        CHECK(QFileInfo::exists(backup));
+        CHECK(FileManager(target).readDailyFile(date.year(), date.month(), date.day()).size() == 2);
         CHECK(data.getDailyRecords(date.year(), date.month(), date.day()).size() == 2);
         importer.previewImport(QUrl::fromLocalFile(backup));
         CHECK(waitLocal(importer) && importer.phase() == "error" && !importer.locked());
@@ -391,7 +547,7 @@ int main(int argc, char **argv)
         const auto target = fixture.filePath("local-target");
         MigrationStore store;
         CHECK(store.open(target, &error));
-        CHECK(store.activeRoot() != target && !store.isLocked());
+        CHECK(store.activeRoot() == target && !store.isLocked());
         CHECK(FileManager(store.activeRoot()).readDailyFile(date.year(), date.month(), date.day()).size() == 2);
     }
 
@@ -406,14 +562,19 @@ int main(int argc, char **argv)
         {
             MigrationStore store;
             CHECK(store.open(root, &error));
-            CHECK(store.saveTask({{"taskId", id}, {"role", "local-import"}, {"state", "VERIFYING"}}, &error));
+            TransferData::Preview analyzed;
+        CHECK(TransferData::analyzeImport(root, snapshot, &analyzed, &error));
+        CHECK(store.saveTask({{"schema", 2}, {"confirmed", true}, {"activeDigest", analyzed.activeDigest},
+                              {"snapshotDigest", analyzed.snapshotDigest}, {"taskId", id}, {"role", "local-import"}, {"state", "COMMITTING"}}, &error));
             CHECK(TransferData::buildCandidate(root, snapshot, store.candidateRoot(id), nullptr, &error));
             CHECK(store.prepareLocalCommit(id, identity, &error));
             CHECK(store.activeRoot() == root && store.isLocked());
         }
         MigrationStore restarted;
         CHECK(restarted.open(root, &error));
-        CHECK(restarted.activeRoot() == restarted.candidateRoot(id) && !restarted.isLocked());
+        restarted.finishCleanup();
+        CHECK(restarted.activeRoot() == root && !restarted.isLocked());
+        CHECK(!QFileInfo::exists(restarted.candidateRoot(id)));
         CHECK(restarted.hasImportedBackup(identity, &error) && error.isEmpty());
         CHECK(!restarted.hasImportedBackup(QString(64, 'b'), &error) && error.isEmpty());
         CHECK(restarted.lastImportReceipt(&error).isEmpty() && error.isEmpty());
@@ -434,7 +595,10 @@ int main(int argc, char **argv)
         CHECK(!competing.open(b));
         const auto candidate = store.candidateRoot(importId);
         CHECK(QDir().mkpath(QFileInfo(candidate).absolutePath()));
-        CHECK(store.saveTask({{"taskId", importId}, {"role", "import"}, {"state", "PREVIEW_READY"},
+        TransferData::Preview analyzed;
+        CHECK(TransferData::analyzeImport(b, received, &analyzed, &error));
+        CHECK(store.saveTask({{"schema", 2}, {"confirmed", true}, {"activeDigest", analyzed.activeDigest},
+                              {"snapshotDigest", analyzed.snapshotDigest}, {"taskId", importId}, {"role", "import"}, {"state", "COMMITTING"},
                               {"exportId", exportId}, {"manifestHash", hash}}, &error));
         MigrationData::Counts counts;
         CHECK(MigrationData::buildCandidate(b, received, candidate, &counts, &error));
@@ -447,13 +611,73 @@ int main(int argc, char **argv)
     {
         MigrationStore store;
         CHECK(store.open(b, &error));
+        store.finishCleanup();
         CHECK(!store.hasPreparedCommit() && !store.isLocked());
-        CHECK(store.activeRoot() == store.candidateRoot(importId));
+        CHECK(store.activeRoot() == b);
+        CHECK(!QFileInfo::exists(store.candidateRoot(importId)));
         CHECK(store.receipt(exportId, &error).value("manifestHash").toString() == hash);
         FileManager oldFiles(b), newFiles(store.activeRoot());
-        CHECK(oldFiles.readDailyFile(date.year(), date.month(), date.day()).size() == 1);
+        CHECK(oldFiles.readDailyFile(date.year(), date.month(), date.day()).size() == 2);
         CHECK(newFiles.readDailyFile(date.year(), date.month(), date.day()).size() == 2);
     }
+    // Live activation rebinds existing manager objects without creating an
+    // absent DB and never changes the live manager if the commit is refused.
+    {
+        MigrationStore store;
+        CHECK(store.open(b, &error));
+        const auto oldRoot = store.activeRoot();
+        const auto liveExport = QUuid::createUuid().toString(QUuid::WithoutBraces);
+        const auto liveImport = QUuid::createUuid().toString(QUuid::WithoutBraces);
+        const auto candidate = store.candidateRoot(liveImport);
+        DatabaseManager db;
+        CHECK(db.open(QDir(oldRoot).filePath("just_do.db")));
+        FileManager files(oldRoot);
+        DataManager data(&files, &db);
+        CHECK(data.getDailyRecords(date.year(), date.month(), date.day()).size() == 2);
+        CHECK(!data.activateMigrationRoot(oldRoot, [] { return true; })); // not locked
+        data.writeGate().restore(true);
+        CHECK(!QFileInfo::exists(QDir(candidate).filePath("just_do.db")));
+        CHECK(data.getDailyRecords(date.year(), date.month(), date.day()).size() == 2);
+        TransferData::Preview analyzed;
+        CHECK(TransferData::analyzeImport(oldRoot, received, &analyzed, &error));
+        CHECK(store.saveTask({{"schema", 2}, {"confirmed", true}, {"activeDigest", analyzed.activeDigest},
+                              {"snapshotDigest", analyzed.snapshotDigest}, {"taskId", liveImport}, {"role", "import"}, {"state", "COMMITTING"},
+                              {"exportId", liveExport}, {"manifestHash", hash}}, &error));
+        CHECK(MigrationData::buildCandidate(oldRoot, received, candidate, nullptr, &error));
+        CHECK(store.prepareCommit(liveImport, liveExport, hash,
+            {{"importId", liveImport}, {"exportId", liveExport}, {"manifestHash", hash}, {"state", "COMPLETED"}},
+            &error));
+        CHECK(!data.activateMigrationRoot(oldRoot, [] { return false; }));
+        CHECK(FileManager(oldRoot).readDailyFile(date.year(), date.month(), date.day()).size() == 2);
+        CHECK(data.getDailyRecords(date.year(), date.month(), date.day()).isEmpty());
+        CHECK(store.activeRoot() == oldRoot && store.hasPreparedCommit() && data.writeGate().locked());
+        CHECK(data.activateMigrationRoot(oldRoot, [&] {
+            return store.completePreparedCommit(&error) && store.activeRoot() == oldRoot
+                && !store.isLocked() && store.receipt(liveExport).value("manifestHash").toString() == hash;
+        }));
+        store.finishCleanup();
+        CHECK(data.writeGate().locked());
+        CHECK(data.getDailyRecords(date.year(), date.month(), date.day()).size() == 3);
+        CHECK(db.getIndexEntry(date.year(), date.month(), date.day())->version > 1);
+        data.writeGate().restore(false);
+        CHECK(data.addRecord(date.year(), date.month(), date.day(), "08:15", "after live migration")
+              == ErrorCode::Success);
+        CHECK(data.getDailyRecords(date.year(), date.month(), date.day()).size() == 4);
+        FileManager prior(oldRoot);
+        CHECK(prior.readDailyFile(date.year(), date.month(), date.day()).size() == 4);
+        CHECK(!QFileInfo::exists(candidate));
+        CHECK(data.addRecord(2026, 12, 2, "09:10", "after publish") == ErrorCode::Success);
+        CHECK(data.clearDate(2026, 12, 2));
+        CHECK(prior.readDailyFile(2026, 12, 2).isEmpty());
+    }
+
+    {
+        MigrationStore reopened;
+        CHECK(reopened.open(b, &error) && reopened.activeRoot() == b);
+        CHECK(FileManager(b).readDailyFile(date.year(), date.month(), date.day()).size() == 4);
+        CHECK(FileManager(b).readDailyFile(2026, 12, 2).isEmpty());
+    }
+
     const auto secondExport = QUuid::createUuid().toString(QUuid::WithoutBraces);
     const auto secondImport = QUuid::createUuid().toString(QUuid::WithoutBraces);
     const auto priorRoot = [&] {
@@ -464,7 +688,10 @@ int main(int argc, char **argv)
     {
         MigrationStore store;
         CHECK(store.open(b, &error));
-        CHECK(store.saveTask({{"taskId", secondImport}, {"role", "import"}, {"state", "PREVIEW_READY"},
+        TransferData::Preview analyzed;
+        CHECK(TransferData::analyzeImport(priorRoot, received, &analyzed, &error));
+        CHECK(store.saveTask({{"schema", 2}, {"confirmed", true}, {"activeDigest", analyzed.activeDigest},
+                              {"snapshotDigest", analyzed.snapshotDigest}, {"taskId", secondImport}, {"role", "import"}, {"state", "COMMITTING"},
                               {"exportId", secondExport}, {"manifestHash", hash}}, &error));
         const auto candidate = store.candidateRoot(secondImport);
         CHECK(MigrationData::buildCandidate(priorRoot, received, candidate, nullptr, &error));
@@ -481,60 +708,15 @@ int main(int argc, char **argv)
     }
     {
         MigrationStore store;
-        CHECK(store.open(b, &error));
-        CHECK(store.activeRoot() == priorRoot);
-        CHECK(!store.hasPreparedCommit() && store.isLocked());
+        const bool recovered = store.open(b, &error);
+        // Corrupt prepared candidate must never be published or receive a success receipt.
+        CHECK(FileManager(b).readDailyFile(date.year(), date.month(), date.day()).size() == 4);
+        CHECK(store.receipt(secondExport, &error).isEmpty());
+        CHECK(recovered && store.activeRoot() == priorRoot);
         CHECK(store.task().value("state").toString() == "FAILED");
-        CHECK(store.receipt(secondExport, &error).isEmpty() && error.isEmpty());
+        CHECK(!store.hasPreparedCommit());
         CHECK(store.clearTask(&error));
         CHECK(store.discardTemporary(secondImport, true));
-        CHECK(!QFileInfo::exists(store.candidateRoot(secondImport)));
-        CHECK(QFileInfo::exists(QDir(priorRoot).filePath("just_do.db")));
-        CHECK(QFileInfo::exists(QDir(b).filePath("just_do.db")));
-    }
-
-    // Live activation rebinds existing manager objects without creating an
-    // absent DB and never changes the live manager if the commit is refused.
-    {
-        MigrationStore store;
-        CHECK(store.open(b, &error));
-        const auto oldRoot = store.activeRoot();
-        const auto liveExport = QUuid::createUuid().toString(QUuid::WithoutBraces);
-        const auto liveImport = QUuid::createUuid().toString(QUuid::WithoutBraces);
-        const auto candidate = store.candidateRoot(liveImport);
-        DatabaseManager db;
-        CHECK(db.open(QDir(oldRoot).filePath("just_do.db")));
-        FileManager files(oldRoot);
-        DataManager data(&files, &db);
-        CHECK(data.getDailyRecords(date.year(), date.month(), date.day()).size() == 2);
-        CHECK(!data.activateMigrationRoot(candidate, [] { return true; })); // not locked
-        data.writeGate().restore(true);
-        bool commitCalled = false;
-        CHECK(!data.activateMigrationRoot(candidate, [&] { commitCalled = true; return true; }));
-        CHECK(!commitCalled && !QFileInfo::exists(QDir(candidate).filePath("just_do.db")));
-        CHECK(data.getDailyRecords(date.year(), date.month(), date.day()).size() == 2);
-        CHECK(store.saveTask({{"taskId", liveImport}, {"role", "import"}, {"state", "PREVIEW_READY"},
-                              {"exportId", liveExport}, {"manifestHash", hash}}, &error));
-        CHECK(MigrationData::buildCandidate(oldRoot, received, candidate, nullptr, &error));
-        CHECK(store.prepareCommit(liveImport, liveExport, hash,
-            {{"importId", liveImport}, {"exportId", liveExport}, {"manifestHash", hash}, {"state", "COMPLETED"}},
-            &error));
-        CHECK(!data.activateMigrationRoot(candidate, [] { return false; }));
-        CHECK(data.getDailyRecords(date.year(), date.month(), date.day()).size() == 2);
-        CHECK(store.activeRoot() == oldRoot && store.hasPreparedCommit() && data.writeGate().locked());
-        CHECK(data.activateMigrationRoot(candidate, [&] {
-            return store.completePreparedCommit(&error) && store.activeRoot() == candidate
-                && !store.isLocked() && store.receipt(liveExport).value("manifestHash").toString() == hash;
-        }));
-        CHECK(data.writeGate().locked());
-        CHECK(data.getDailyRecords(date.year(), date.month(), date.day()).size() == 3);
-        CHECK(db.getIndexEntry(date.year(), date.month(), date.day())->version > 1);
-        data.writeGate().restore(false);
-        CHECK(data.addRecord(date.year(), date.month(), date.day(), "08:15", "after live migration")
-              == ErrorCode::Success);
-        CHECK(data.getDailyRecords(date.year(), date.month(), date.day()).size() == 4);
-        FileManager prior(oldRoot);
-        CHECK(prior.readDailyFile(date.year(), date.month(), date.day()).size() == 2);
     }
 
     return 0;
