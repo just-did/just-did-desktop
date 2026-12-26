@@ -2,6 +2,9 @@
 #include "core/DatabaseManager.h"
 #include "core/FileManager.h"
 #include "core/MigrationStore.h"
+#include "core/RootManagementLock.h"
+#include "core/ReplacementTransaction.h"
+#include <QDirIterator>
 #include "core/TransferData.h"
 #include <QCoreApplication>
 #include <QCryptographicHash>
@@ -68,11 +71,12 @@ struct Fixture {
         REQUIRE(dir.isValid());
         root = dir.filePath("configured");
         QString error;
-        {
-            MigrationStore store;
-            REQUIRE(store.open(root, &error));
-            state = store.stateDir();
-        }
+        // The prior version placed migration metadata in a hashed sibling.
+        // Build that exact layout directly, not a new-layout state directory.
+        REQUIRE(QDir().mkpath(root));
+        root = QFileInfo(root).canonicalFilePath();
+        state = RootManagementLock::legacyStatePath(root);
+        REQUIRE(!state.isEmpty() && state != at(root, ".justdid"));
         generation = at(state, "generations/" + importId);
         REQUIRE(createData(generation, oldRecord));
         if (!missingConfigured) REQUIRE(createData(root, newRecord));
@@ -96,8 +100,12 @@ struct Fixture {
     {
         REQUIRE(store.activeRoot() == store.baseRoot());
         REQUIRE(!store.isLocked() && !store.hasPreparedCommit());
-        REQUIRE(QFileInfo::exists(at(state, "layout-state.json")));
+        REQUIRE(store.stateDir() == at(root, ".justdid"));
+        REQUIRE(QFileInfo::exists(at(store.stateDir(), "layout-state.json")));
+        REQUIRE(!QFileInfo::exists(at(state, "layout-state.json")));
         REQUIRE(!QFileInfo::exists(at(state, "active-root.json")));
+        REQUIRE(!QFileInfo::exists(at(state, "receipts")));
+        REQUIRE(!QFileInfo::exists(at(state, "backup-receipts")));
         REQUIRE(!QFileInfo::exists(generation));
         REQUIRE(expectedData(root, expected));
         QString error;
@@ -143,7 +151,8 @@ bool fourCase(const QString &oldRecord, const QString &newRecord, int choice, bo
         if (QFileInfo::exists(at(f.root, "just_do.db"))) REQUIRE(db.openExisting(at(f.root, "just_do.db")));
         else { REQUIRE(QDir().mkpath(f.root)); REQUIRE(db.open(at(f.root, "just_do.db"))); }
         REQUIRE(expectedData(f.root, expected));
-        store.finishCleanup();
+        REQUIRE(store.markDatabaseInitialized(&error));
+        REQUIRE(store.finalizeStateLayout(&error));
         REQUIRE(f.checkCompleted(store, useOld, expected));
         REQUIRE(!QFileInfo::exists(at(f.state, "replacement")));
         REQUIRE(!QFileInfo::exists(at(f.state, "tasks")));
@@ -180,6 +189,16 @@ bool cancelledChoice()
     Fixture f;
     REQUIRE(f.setup("legacy data", "configured data", false));
     QString error;
+    const auto digestFile = [](const QString &path) {
+        QFile file(path);
+        return file.open(QIODevice::ReadOnly) ? QCryptographicHash::hash(file.readAll(), QCryptographicHash::Sha256) : QByteArray{};
+    };
+    const auto oldReport = FileManager(f.generation).buildAbsolutePath(2026,7,23);
+    const auto newReport = FileManager(f.root).buildAbsolutePath(2026,7,23);
+    const auto oldBytes = digestFile(oldReport), newBytes = digestFile(newReport);
+    const auto pointerBytes = digestFile(at(f.state,"active-root.json"));
+    const auto receiptBytes = digestFile(at(f.state,"receipts/"+f.exportId+".json"));
+    REQUIRE(!oldBytes.isEmpty() && !newBytes.isEmpty() && !pointerBytes.isEmpty() && !receiptBytes.isEmpty());
     for (int attempt = 0; attempt < 2; ++attempt) {
         MigrationStore store;
         REQUIRE(!store.open(f.root, &error) && error == "LEGACY_ROOT_CHOICE_REQUIRED");
@@ -187,6 +206,9 @@ bool cancelledChoice()
         REQUIRE(expectedData(f.root, "configured data"));
         REQUIRE(QFileInfo::exists(at(f.state, "active-root.json")));
         REQUIRE(!QFileInfo::exists(at(f.state, "layout-state.json")));
+        REQUIRE(digestFile(oldReport) == oldBytes && digestFile(newReport) == newBytes);
+        REQUIRE(digestFile(at(f.state,"active-root.json")) == pointerBytes);
+        REQUIRE(digestFile(at(f.state,"receipts/"+f.exportId+".json")) == receiptBytes);
     }
     return true;
 }
@@ -273,7 +295,8 @@ bool pendingNoticeSurvivesRestart()
         REQUIRE(!store.takeAutomaticLegacyMigrationNotice());
         DatabaseManager db;
         REQUIRE(db.openExisting(at(f.root,"just_do.db")));
-        store.finishCleanup();
+        REQUIRE(store.markDatabaseInitialized(&error));
+        REQUIRE(store.finalizeStateLayout(&error));
         // Simulate a UI which was never opened/unlocked before shutdown.
         REQUIRE(db.checkpointAndClose(&error));
     }
@@ -283,7 +306,8 @@ bool pendingNoticeSurvivesRestart()
         REQUIRE(!store.takeAutomaticLegacyMigrationNotice());
         DatabaseManager db;
         REQUIRE(db.openExisting(at(f.root,"just_do.db")));
-        store.finishCleanup();
+        REQUIRE(store.markDatabaseInitialized(&error));
+        REQUIRE(store.finalizeStateLayout(&error));
         REQUIRE(store.takeAutomaticLegacyMigrationNotice() && !store.takeAutomaticLegacyMigrationNotice());
         REQUIRE(db.checkpointAndClose(&error));
     }
@@ -292,9 +316,164 @@ bool pendingNoticeSurvivesRestart()
         REQUIRE(store.open(f.root, &error));
         DatabaseManager db;
         REQUIRE(db.openExisting(at(f.root,"just_do.db")));
-        store.finishCleanup();
+        REQUIRE(store.markDatabaseInitialized(&error));
+        REQUIRE(store.finalizeStateLayout(&error));
         REQUIRE(!store.takeAutomaticLegacyMigrationNotice());
         REQUIRE(db.checkpointAndClose(&error));
+    }
+    return true;
+}
+
+// Reconstruct the previous released schema-2 intent and generate its journal
+// with the actual replacement engine, including the old absolute sibling paths.
+QByteArray legacyCandidateHash(const QString &root)
+{
+    QStringList paths{"data", "just_do.db"};
+    QDirIterator it(at(root, "data"), QDir::AllEntries | QDir::NoDotAndDotDot | QDir::Hidden | QDir::System,
+                    QDirIterator::Subdirectories);
+    while (it.hasNext()) paths.append(QDir(root).relativeFilePath(it.next()));
+    paths.sort(Qt::CaseSensitive);
+    QCryptographicHash combined(QCryptographicHash::Sha256);
+    for (const auto &relative : paths) {
+        combined.addData(relative.toUtf8());
+        combined.addData(QByteArray(1, '\0'));
+        if (QFileInfo(at(root,relative)).isDir()) { combined.addData("D"); continue; }
+        QFile file(at(root,relative));
+        QCryptographicHash item(QCryptographicHash::Sha256);
+        if (!file.open(QIODevice::ReadOnly) || !item.addData(&file)) return {};
+        combined.addData("F");
+        combined.addData(item.result());
+    }
+    return combined.result().toHex();
+}
+
+bool adoptCompletedOldHistory(bool conflict)
+{
+    QTemporaryDir temp;
+    REQUIRE(temp.isValid());
+    const auto root=temp.filePath("configured");
+    REQUIRE(createData(root,"already imported"));
+    const auto old=RootManagementLock::legacyStatePath(root), internal=at(root,".justdid");
+    const auto importId=uuid(), exportId=uuid(), backupId=uuid(), outgoingId=uuid();
+    const auto manifest=QString(64,'a'), backupHash=QString(64,'b');
+    const QJsonObject receipt{{"importId",importId},{"exportId",exportId},{"manifestHash",manifest},{"state","COMPLETED"}};
+    const QJsonObject exported{{"exportId",outgoingId},{"manifestHash",manifest},{"state","EXPORT_DELIVERED"}};
+    const QJsonObject backup{{"schema",1},{"importId",backupId},{"backupHash",backupHash}};
+    const QJsonObject layout{{"schema",2},{"layout","configured"},{"requiresDatabase",true},
+        {"lastApplied",QJsonObject{{"kind","qr"},{"importId",importId},{"exportId",exportId}}}, {"transactionId",importId}};
+    REQUIRE(saveJson(at(old,"receipts/"+exportId+".json"),receipt));
+    REQUIRE(saveJson(at(old,"export-receipts/"+outgoingId+".json"),exported));
+    REQUIRE(saveJson(at(old,"backup-receipts/"+backupHash+".json"),backup));
+    REQUIRE(saveJson(at(old,"layout-state.json"),layout));
+    if (conflict) {
+        auto changed=receipt; changed["manifestHash"]=QString(64,'c');
+        REQUIRE(saveJson(at(internal,"receipts/"+exportId+".json"),changed));
+        QString error;
+        MigrationStore store;
+        REQUIRE(!store.open(root,&error) && !error.isEmpty());
+        REQUIRE(expectedData(root,"already imported"));
+        const auto checkJson=[](const QString &path){QFile f(path);return f.open(QIODevice::ReadOnly)?QJsonDocument::fromJson(f.readAll()).object():QJsonObject{};};
+        REQUIRE(checkJson(at(old,"receipts/"+exportId+".json"))==receipt);
+        REQUIRE(checkJson(at(internal,"receipts/"+exportId+".json"))==changed);
+        return true;
+    }
+    QString error;
+    {
+        MigrationStore store;
+        REQUIRE(store.open(root,&error));
+        REQUIRE(store.stateDir()==internal && store.activeRoot()==root);
+        REQUIRE(store.lastImportReceipt(&error)==receipt && error.isEmpty());
+        REQUIRE(store.exportReceipt(outgoingId,&error)==exported && error.isEmpty());
+        REQUIRE(store.hasImportedBackup(backupHash,&error)&&error.isEmpty());
+        REQUIRE(QFileInfo::exists(at(old,"layout-state.json"))); // cleanup only after usable DB
+        DatabaseManager db;
+        REQUIRE(db.openExisting(at(root,"just_do.db")));
+        REQUIRE(store.markDatabaseInitialized(&error));
+        REQUIRE(store.finalizeStateLayout(&error));
+        REQUIRE(!QFileInfo::exists(at(old,"layout-state.json")));
+        REQUIRE(db.checkpointAndClose(&error));
+    }
+    const auto moved=temp.filePath("moved");
+    REQUIRE(QDir().rename(root,moved));
+    {
+        MigrationStore store;
+        REQUIRE(store.open(moved,&error));
+        REQUIRE(store.lastImportReceipt(&error)==receipt && error.isEmpty());
+        REQUIRE(store.exportReceipt(outgoingId,&error)==exported && error.isEmpty());
+        REQUIRE(store.hasImportedBackup(backupHash,&error)&&error.isEmpty());
+        REQUIRE(expectedData(moved,"already imported"));
+    }
+    return true;
+}
+
+bool recoverOldAbsoluteJournal(const QString &interrupt)
+{
+    QTemporaryDir temp;
+    REQUIRE(temp.isValid());
+    const auto root=temp.filePath("configured"), source=temp.filePath("source"), snapshot=temp.filePath("snapshot");
+    REQUIRE(createData(root,"existing") && createData(source,"incoming"));
+    QString error;
+    REQUIRE(TransferData::createSnapshot(source,snapshot,&error));
+    const auto oldState=RootManagementLock::legacyStatePath(root), transaction=at(oldState,"replacement");
+    const auto id=uuid(), hash=QString(64,'b'), stage=at(transaction,"stage-"+id);
+    TransferData::Preview preview;
+    REQUIRE(TransferData::analyzeImport(root,snapshot,&preview,&error));
+    REQUIRE(TransferData::buildCandidate(root,snapshot,stage,nullptr,&error));
+    const auto candidateSha=QString::fromLatin1(legacyCandidateHash(stage));
+    REQUIRE(candidateSha.size()==64);
+    REQUIRE(saveJson(at(oldState,"task.json"),{{"schema",2},{"confirmed",true},{"taskId",id},{"role","local-import"},
+        {"state","COMMITTING"},{"activeDigest",preview.activeDigest},{"snapshotDigest",preview.snapshotDigest},{"backupHash",hash}}));
+    REQUIRE(saveJson(at(oldState,"replace-intent.json"),{{"schema",2},{"id",id},{"kind","backup"},{"backupHash",hash},
+        {"configuredDigest",preview.activeDigest},{"candidateSha256",candidateSha}}));
+    const QJsonObject context{{"schema",2},{"id",id},{"kind","backup"}};
+    {
+        // v1.2.5 used the configured root's parent for replacement scope.
+        ReplacementTransaction tx(transaction,QFileInfo(root).absolutePath());
+        REQUIRE(DatabaseManager::checkpointExisting(at(root,"just_do.db"),&error));
+        REQUIRE(tx.prepare({{at(stage,"data"),at(root,"data")},{at(stage,"just_do.db"),at(root,"just_do.db")}},context,&error));
+        if (!interrupt.isEmpty()) {
+            tx.setCheckpoint([&](const QString &point){return point!=interrupt;});
+            REQUIRE(!tx.resume([](QString*){return true;},&error));
+            REQUIRE(!tx.committed());
+        } else {
+            REQUIRE(tx.resume([&](QString*){return legacyCandidateHash(root)==candidateSha.toLatin1();},&error));
+            REQUIRE(tx.committed());
+        }
+    }
+    const auto journal=at(transaction,"journal.json");
+    QFile evidence(journal);
+    REQUIRE(evidence.open(QIODevice::ReadOnly));
+    const auto oldJournal=evidence.readAll(); evidence.close();
+    REQUIRE(oldJournal.contains(stage.toUtf8()) && oldJournal.contains(root.toUtf8()));
+    {
+        MigrationStore store;
+        REQUIRE(store.open(root,&error));
+        REQUIRE(store.activeRoot()==root && !store.isLocked());
+        // Existing old journal must stay in the original path until the live DB
+        // opens and terminal cleanup can run; no journal is renamed early.
+        REQUIRE(QFileInfo::exists(journal));
+        REQUIRE(!QFileInfo::exists(at(root,".justdid/replacement/journal.json")));
+        DatabaseManager db;
+        REQUIRE(db.openExisting(at(root,"just_do.db")));
+        FileManager files(root); DataManager data(&files,&db);
+        REQUIRE(data.getDailyRecords(2026,7,23).size()==2);
+        REQUIRE(store.markDatabaseInitialized(&error));
+        REQUIRE(store.finalizeStateLayout(&error));
+        REQUIRE(store.stateDir()==at(root,".justdid"));
+        REQUIRE(!QFileInfo::exists(journal));
+        REQUIRE(!QFileInfo::exists(at(oldState,"replace-intent.json")));
+        REQUIRE(!QFileInfo::exists(at(oldState,"task.json")));
+        REQUIRE(store.hasImportedBackup(hash,&error) && error.isEmpty());
+        REQUIRE(db.checkpointAndClose(&error));
+    }
+    const auto moved=temp.filePath("moved-configured");
+    REQUIRE(QDir().rename(root,moved));
+    {
+        MigrationStore store;
+        REQUIRE(store.open(moved,&error));
+        REQUIRE(store.hasImportedBackup(hash,&error) && error.isEmpty());
+        REQUIRE(FileManager(moved).readDailyFile(2026,7,23).size()==2);
+        REQUIRE(store.stateDir()==at(moved,".justdid"));
     }
     return true;
 }
@@ -357,6 +536,9 @@ int main(int argc, char **argv)
         MigrationStore store;
         CHECK(store.open(dir.filePath("configured"), &error));
         CHECK(store.activeRoot() == store.baseRoot() && !store.isLocked());
+        CHECK(store.stateDir() == at(store.baseRoot(), ".justdid"));
+        CHECK(QFileInfo::exists(at(store.baseRoot(), ".justdid.lock")));
+        CHECK(!QFileInfo::exists(RootManagementLock::legacyStatePath(store.baseRoot())));
     }
     CHECK(fourCase("old", "new", 1, false));
     CHECK(fourCase("old", "new", 0, false));
@@ -375,6 +557,11 @@ int main(int argc, char **argv)
     CHECK(missingCommittedDatabase());
     CHECK(unmanagedLegacyCannotBeDiscardedAutomatically());
     CHECK(pendingNoticeSurvivesRestart());
+    CHECK(adoptCompletedOldHistory(false));
+    CHECK(adoptCompletedOldHistory(true));
+    CHECK(recoverOldAbsoluteJournal("after-backup-0"));
+    CHECK(recoverOldAbsoluteJournal("after-replace-0"));
+    CHECK(recoverOldAbsoluteJournal({}));
     CHECK(recoverDeliveredExportCleanup());
     return 0;
 }

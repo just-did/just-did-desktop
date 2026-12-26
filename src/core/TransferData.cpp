@@ -86,18 +86,69 @@ bool disjoint(const QString &a, const QString &b)
     return !containsPath(a, b) && !containsPath(b, a);
 }
 
+// Reject lexical traversal and a reparse point anywhere in the directory chain,
+// rather than only checking the final directory (canonical resolution alone
+// would otherwise disguise an unsafe alias).
+bool safePathChain(const QString &path)
+{
+    if (path.trimmed().isEmpty() || QDir::fromNativeSeparators(path).split('/').contains(QStringLiteral("..")))
+        return false;
+    QString cursor = QDir::cleanPath(QFileInfo(path).absoluteFilePath());
+    for (;;) {
+        const QFileInfo info(cursor);
+        if (linked(info) || (info.exists() && !info.isDir())) return false;
+        const QString parent = info.absolutePath();
+        if (parent == cursor) break;
+        cursor = parent;
+    }
+    return true;
+}
+
+bool sameResolvedPath(const QString &a, const QString &b)
+{
+#ifdef Q_OS_WIN
+    return a.compare(b, Qt::CaseInsensitive) == 0;
+#else
+    return a == b;
+#endif
+}
+
+enum class InternalPath { Snapshot, Candidate };
+
+bool allowedWorkingPath(const QString &active, const QString &work, InternalPath kind)
+{
+    if (disjoint(active, work)) return true;
+    if (sameResolvedPath(active, work) || !containsPath(active, work)) return false;
+    const QString rel = QDir(active).relativeFilePath(work);
+    static const QString uuid = QStringLiteral("(?!00000000-0000-0000-0000-000000000000)[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}");
+#ifdef Q_OS_WIN
+    constexpr auto options = QRegularExpression::CaseInsensitiveOption;
+#else
+    constexpr auto options = QRegularExpression::NoPatternOption;
+#endif
+    static const QRegularExpression snapshot(QStringLiteral("\\A\\.justdid/tasks/") + uuid
+        + QStringLiteral("/(?:snapshot|snapshot-") + uuid
+        + QStringLiteral("|export-[A-Za-z0-9]{6}/snapshot)\\z"), options);
+    static const QRegularExpression candidate(QStringLiteral("\\A\\.justdid/replacement/stage-") + uuid
+        + QStringLiteral("\\z"), options);
+    return (kind == InternalPath::Snapshot ? snapshot : candidate).match(rel).hasMatch();
+}
+
 QString existingRoot(const QString &path)
 {
-    if (path.trimmed().isEmpty()) return {};
+    if (!safePathChain(path)) return {};
     const QFileInfo info(path);
     if (!info.isDir() || linked(info)) return {};
-    return QDir::fromNativeSeparators(info.canonicalFilePath());
+    const auto canonical = QDir::fromNativeSeparators(info.canonicalFilePath());
+    const auto absolute = QDir::cleanPath(QDir::fromNativeSeparators(info.absoluteFilePath()));
+    return sameResolvedPath(canonical, absolute) ? canonical : QString{};
 }
+
 
 // Resolve the nearest existing ancestor first, so a sibling path cannot alias a live root.
 QString freshRoot(const QString &path)
 {
-    if (path.trimmed().isEmpty()) return {};
+    if (!safePathChain(path)) return {};
     QString cursor = QDir::cleanPath(QFileInfo(path).absoluteFilePath());
     QStringList tail;
     for (;;) {
@@ -600,7 +651,7 @@ bool createSnapshot(const QString &activeRoot, const QString &freshSnapshotRoot,
     if (error) error->clear();
     const QString active = existingRoot(activeRoot);
     const QString snapshot = freshRoot(freshSnapshotRoot);
-    if (active.isEmpty() || snapshot.isEmpty() || !disjoint(active, snapshot))
+    if (active.isEmpty() || snapshot.isEmpty() || !allowedWorkingPath(active, snapshot, InternalPath::Snapshot))
         return fail(error, "INVALID_ROOT");
     Index days;
     Batches batches;
@@ -808,7 +859,7 @@ bool analyzeImport(const QString &activeRoot, const QString &snapshotRoot,
     if (error) error->clear();
     if (preview) *preview = {};
     const auto active = existingRoot(activeRoot), snapshot = existingRoot(snapshotRoot);
-    if (active.isEmpty() || snapshot.isEmpty() || !disjoint(active, snapshot))
+    if (active.isEmpty() || snapshot.isEmpty() || !allowedWorkingPath(active, snapshot, InternalPath::Snapshot))
         return fail(error, "INVALID_ROOT");
     Index base, incoming;
     Batches batches, otherBatches;
@@ -855,7 +906,7 @@ bool stageRootCopy(const QString &sourceRoot, const QString &configuredRoot,
     const auto configured = QFileInfo(configuredRoot).exists()
         ? existingRoot(configuredRoot) : freshRoot(configuredRoot);
     if (source.isEmpty() || configured.isEmpty() || stage.isEmpty()
-        || !disjoint(source, configured) || !disjoint(source, stage) || !disjoint(configured, stage))
+        || !disjoint(source, configured) || !disjoint(source, stage) || !allowedWorkingPath(configured, stage, InternalPath::Candidate))
         return fail(error, "INVALID_ROOT");
     Index sourceDays, configDays;
     Batches sourceBatches, configBatches;
@@ -915,8 +966,8 @@ bool buildCandidate(const QString &activeRoot, const QString &verifiedSnapshotRo
     const QString active = existingRoot(activeRoot);
     const QString snapshot = existingRoot(verifiedSnapshotRoot);
     const QString candidate = freshRoot(freshCandidateRoot);
-    if (active.isEmpty() || snapshot.isEmpty() || candidate.isEmpty() || !disjoint(active, snapshot)
-        || !disjoint(active, candidate) || !disjoint(snapshot, candidate))
+    if (active.isEmpty() || snapshot.isEmpty() || candidate.isEmpty() || !allowedWorkingPath(active, snapshot, InternalPath::Snapshot)
+        || !allowedWorkingPath(active, candidate, InternalPath::Candidate) || !disjoint(snapshot, candidate))
         return fail(error, "INVALID_ROOT");
     Index base, incoming, result;
     Batches batches, otherBatches;

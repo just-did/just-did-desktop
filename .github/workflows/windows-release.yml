@@ -170,6 +170,7 @@ jobs:
               $path = $entry.FullName.Replace('\','/')
               if (!$path.StartsWith("$root/") -or
                   $path -match "^$root/(data|just-did-data|logs|qmltooling)(/|$)" -or
+                  $path -match '(^|/)\.justdid($|/|\.lock$|-migration-[a-f0-9]{64}(/|$)|-root-[a-f0-9]{64}\.lock$)' -or
                   $path -match '(^|/)(\.{1,2})(/|$)|:|/(config\.ya?ml|qr_debug\.png|[^/]*\.(log|db|db-shm|db-wal))$') {
                 throw "Unexpected archive entry: $path"
               }
@@ -203,6 +204,14 @@ jobs:
             if (!(Test-Path "$dir/just-did-data/just_do.db") -or !(Test-Path "$dir/qt_debug.log")) {
               throw 'SQLite or QML initialization did not complete'
             }
+            if (!(Test-Path "$dir/just-did-data/.justdid" -PathType Container) -or
+                !(Test-Path "$dir/just-did-data/.justdid.lock" -PathType Leaf)) {
+              throw 'Root-local migration state or runtime lock was not initialized'
+            }
+            $external = @(Get-ChildItem -LiteralPath $dir -Force | Where-Object {
+              $_.Name -match '^\.justdid-(migration-[a-f0-9]{64}|root-[a-f0-9]{64}\.lock)$'
+            })
+            if ($external.Count -ne 0) { throw 'Unexpected legacy sibling migration state on a new root' }
             if (Select-String -Path "$dir/qt_debug.log" -Pattern 'failed to load component|module .* is not installed' -Quiet) {
               throw 'QML load error'
             }

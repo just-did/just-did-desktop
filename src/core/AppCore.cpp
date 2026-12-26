@@ -101,13 +101,19 @@ bool AppCore::init(const LegacyChoice &legacyChoice)
         return false;
     }
 
+    if (!mMigrationStore.finalizeStateLayout(&migrationError)) {
+        mDbMgr->close();
+        emit startupFailed(migrationError.isEmpty()
+                           ? QStringLiteral("MIGRATION_STATE_ADOPTION_FAILED") : migrationError);
+        return false;
+    }
+
     // 5. FileManager
     mFileMgr.reset(new FileManager(dataRoot));
     LogManager::instance()->info("文件管理器初始化完成");
 
     // 6. DataManager
     mDataMgr.reset(new DataManager(mFileMgr.data(), mDbMgr.data()));
-    mMigrationStore.finishCleanup();
     mDataMgr->writeGate().restore(mMigrationStore.isLocked());
     LogManager::instance()->info("数据管理器初始化完成");
 

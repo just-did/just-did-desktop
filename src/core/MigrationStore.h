@@ -1,9 +1,8 @@
 #pragma once
 
 #include <QJsonObject>
-#include <QLockFile>
+#include "RootManagementLock.h"
 #include <QString>
-#include <memory>
 
 // Stable state for one configured data-root. Keep this object alive for as
 // long as the application uses the root, including during ordinary writes.
@@ -14,6 +13,9 @@ public:
     bool open(const QString &configuredRoot, QString *error = nullptr);
     bool resolveLegacyRoot(bool useLegacy, QString *error = nullptr);
     void finishCleanup();
+    // Only after the configured database has been opened and verified.
+    // Completes a legacy original-path recovery before moving completed history.
+    bool finalizeStateLayout(QString *error = nullptr);
     // Successful automatic legacy adoption is presented once, after the UI is ready.
     bool takeAutomaticLegacyMigrationNotice(QString *error = nullptr);
     bool requiresExistingDatabase() const { return mRequireExistingDatabase; }
@@ -51,6 +53,9 @@ public:
     static bool localTask(const QJsonObject &task);
 
 private:
+    bool openState(QString *error);
+    bool validateInternalState(QString *error) const;
+    QString transactionScope() const;
     bool resolveLegacyRootImpl(bool useLegacy, bool automatic, QString *error);
     void pruneEmptyStateDirs();
     void pruneDeliveredExports();
@@ -77,14 +82,9 @@ private:
     QString mLegacyDigest;
     QString mConfiguredDigest;
     QString mLegacySummary;
-    // The stable sibling lock survives manual removal of migration history.
-    // The legacy lock remains for interoperability with pre-v2 binaries.
-    std::unique_ptr<QLockFile> mIndependentLock;
-    std::unique_ptr<QLockFile> mLock;
-#ifdef Q_OS_WIN
-    void *mIndependentLockGuard = nullptr;
-    void *mLegacyLockGuard = nullptr;
-#endif
+    // Fixed root lock; legacy bridge locks are held only when old traces exist.
+    RootManagementLock mRootLock;
+    bool mUsingLegacyState = false;
     bool mPrepared = false;
     bool mLayoutKnown = false;
     bool mRequireExistingDatabase = false;
