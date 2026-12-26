@@ -14,6 +14,7 @@ if(WIN32)
     set_target_properties(JustDidAccessPreview PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/access-preview")
     add_custom_command(TARGET JustDidAccessPreview POST_BUILD COMMAND ${CMAKE_COMMAND} -E copy_directory
         "${CMAKE_SOURCE_DIR}/src/ui/qml" "$<TARGET_FILE_DIR:JustDidAccessPreview>/qml")
+    justdid_copy_search_dictionary(JustDidAccessPreview)
 endif()
 
 add_executable(justdid_core_tests
@@ -71,3 +72,35 @@ add_executable(justdid_root_history_adoption_tests test_root_history_adoption.cp
 target_link_libraries(justdid_root_history_adoption_tests PRIVATE justdid_core Qt6::Core)
 target_include_directories(justdid_root_history_adoption_tests PRIVATE ${CMAKE_SOURCE_DIR}/src)
 add_test(NAME justdid_root_history_adoption_tests COMMAND justdid_root_history_adoption_tests)
+
+# CTest executables use the same runtime dictionary layout as the app.
+foreach(name IN ITEMS tokenizer index integration)
+    add_executable(justdid_search_${name}_tests test_search_${name}.cpp)
+    target_link_libraries(justdid_search_${name}_tests PRIVATE justdid_service Qt6::Core Qt6::Sql)
+    target_include_directories(justdid_search_${name}_tests PRIVATE ${CMAKE_SOURCE_DIR}/src)
+    add_test(NAME justdid_search_${name}_tests COMMAND justdid_search_${name}_tests)
+endforeach()
+# Single copy target prevents simultaneous writes by parallel test builds.
+add_custom_target(justdid_test_search_dictionary ALL
+    COMMAND ${CMAKE_COMMAND} -E make_directory "$<TARGET_FILE_DIR:justdid_core_tests>/search-dictionary"
+    COMMAND ${CMAKE_COMMAND} -E copy_if_different
+        "${CMAKE_SOURCE_DIR}/third_party/cppjieba/dict/jieba.dict.utf8"
+        "${CMAKE_SOURCE_DIR}/third_party/cppjieba/dict/hmm_model.utf8"
+        "$<TARGET_FILE_DIR:justdid_core_tests>/search-dictionary"
+    VERBATIM
+)
+foreach(name IN ITEMS tokenizer index integration)
+    add_dependencies(justdid_search_${name}_tests justdid_test_search_dictionary)
+endforeach()
+
+# Optional repeatable synthetic performance measurement, never reads a real root.
+add_executable(JustDidSearchBenchmark EXCLUDE_FROM_ALL search_benchmark.cpp)
+target_link_libraries(JustDidSearchBenchmark PRIVATE justdid_core Qt6::Core Qt6::Sql)
+target_include_directories(JustDidSearchBenchmark PRIVATE ${CMAKE_SOURCE_DIR}/src)
+add_dependencies(JustDidSearchBenchmark justdid_test_search_dictionary)
+
+add_executable(justdid_search_summary_formatter_tests test_search_summary_formatter.cpp)
+target_link_libraries(justdid_search_summary_formatter_tests PRIVATE justdid_ui Qt6::Gui)
+target_include_directories(justdid_search_summary_formatter_tests PRIVATE ${CMAKE_SOURCE_DIR}/src)
+add_test(NAME justdid_search_summary_formatter_tests COMMAND justdid_search_summary_formatter_tests)
+set_tests_properties(justdid_search_summary_formatter_tests PROPERTIES ENVIRONMENT "QT_QPA_PLATFORM=offscreen")

@@ -11,6 +11,7 @@ add_library(justdid_ui STATIC
     models/CalendarModel.cpp
     models/RecordListModel.cpp
     QRCodeProvider.cpp
+    SearchSummaryFormatter.cpp
     qrcodegen.cpp
 )
 

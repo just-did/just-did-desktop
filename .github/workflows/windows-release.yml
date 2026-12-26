@@ -181,6 +181,7 @@ jobs:
           $dir = Join-Path $dest $root
           $required = 'JustDid.exe','qml/main.qml','platforms/qwindows.dll','sqldrivers/qsqlite.dll',
             'Qt6Core.dll','Qt6Network.dll','Qt6Quick.dll','Qt6Sql.dll','d3dcompiler_47.dll',
+            'search-dictionary/jieba.dict.utf8','search-dictionary/hmm_model.utf8', 'qml/SearchBox.qml',
             'msvcp140.dll','vcruntime140.dll','vcruntime140_1.dll'
           foreach ($file in $required) {
             if (!(Test-Path "$dir/$file" -PathType Leaf)) { throw "Missing $file" }
@@ -208,6 +209,15 @@ jobs:
                 !(Test-Path "$dir/just-did-data/.justdid.lock" -PathType Leaf)) {
               throw 'Root-local migration state or runtime lock was not initialized'
             }
+            # The shipped QSQLITE and offline dictionary must allow the actual
+            # app to initialize its separate, empty, derived search database.
+            $searchDb = Join-Path $dir 'just-did-data/.justdid/search/index.sqlite'
+            if (!(Test-Path -LiteralPath $searchDb -PathType Leaf)) {
+              throw 'Independent search index was not initialized by the portable app'
+            }
+            python -c "import pathlib,sqlite3,sys; p=pathlib.Path(sys.argv[1]); c=sqlite3.connect(p.resolve().as_uri()+'?mode=ro',uri=True); assert c.execute('PRAGMA application_id').fetchone()==(0x4a445346,); assert c.execute('PRAGMA user_version').fetchone()==(1,); names={r[0] for r in c.execute('SELECT name FROM sqlite_master WHERE type=?',('table',))}; assert {'search_fts','pending_index_update'} <= names; c.close()" $searchDb
+            if ($LASTEXITCODE -ne 0) { throw 'Search database schema smoke check failed' }
+
             $external = @(Get-ChildItem -LiteralPath $dir -Force | Where-Object {
               $_.Name -match '^\.justdid-(migration-[a-f0-9]{64}|root-[a-f0-9]{64}\.lock)$'
             })

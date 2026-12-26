@@ -183,6 +183,7 @@ bool inventory(const QString &state, bool internal, bool allowMarker,
     QStringList children;
     if (!entries(state, children, error)) return false;
     for (const auto &name : children) {
+        if (internal && name == "search") continue; // derived cache is never adopted
         const auto path = QDir(state).filePath(name);
         const auto type = RootManagementLock::probe(path);
         if (type == Entry::Unsafe) return fail(error, "MIGRATION_HISTORY_PATH_UNSAFE");

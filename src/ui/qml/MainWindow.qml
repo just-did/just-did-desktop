@@ -80,6 +80,19 @@ Rectangle {
                     anchors.margins: root.compact ? 13 : 16
                     spacing: 10
 
+                    SearchBox {
+                        id: diarySearch
+                        objectName: "diarySearchBox"
+                        Layout.fillWidth: true
+                        controller: searchController
+                        compact: root.compact
+                        blocked: appAccess.locked || root.migrationLocked || (backupVM && backupVM.locked) || settingsPopup.visible
+                        onDateChosen: (year, month, day) => {
+                            calendarVM.loadMonth(year, month)
+                            timelineVM.selectDate(year, month, day)
+                        }
+                    }
+
                     RowLayout {
                         Layout.fillWidth: true
                         Label {

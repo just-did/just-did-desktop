@@ -1,8 +1,8 @@
 IDI_ICON1 ICON "assets/app.ico"
 
 1 VERSIONINFO
-FILEVERSION 1,2,6,0
-PRODUCTVERSION 1,2,6,0
+FILEVERSION 1,2,7,0
+PRODUCTVERSION 1,2,7,0
 FILEOS 0x40004L
 FILETYPE 0x1L
 BEGIN
@@ -12,11 +12,11 @@ BEGIN
         BEGIN
             VALUE "CompanyName", "Just Did"
             VALUE "FileDescription", "Just Did"
-            VALUE "FileVersion", "1.2.6"
+            VALUE "FileVersion", "1.2.7"
             VALUE "InternalName", "JustDid"
             VALUE "OriginalFilename", "JustDid.exe"
             VALUE "ProductName", "Just Did"
-            VALUE "ProductVersion", "1.2.6"
+            VALUE "ProductVersion", "1.2.7"
         END
     END
     BLOCK "VarFileInfo"

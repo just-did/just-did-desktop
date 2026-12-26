@@ -75,6 +75,8 @@ ErrorCode DataManager::addRecord(int year, int month, int day,
     QString targetPath = mFileMgr->buildAbsolutePath(year, month, day);
     QString tmpPath = mFileMgr->buildTmpPath(year, month, day);
 
+    emit searchPreparing(year*10000+month*100+day, QStringLiteral("local"));
+
     // Write to tmp file only (don't rename yet)
     QDir().mkpath(QFileInfo(tmpPath).absolutePath());
     QFile tmpFile(tmpPath);
@@ -83,8 +85,8 @@ ErrorCode DataManager::addRecord(int year, int month, int day,
     }
 
     QString fileContent = FileManager::serializeRecords(records);
-    tmpFile.write(fileContent.toUtf8());
-    tmpFile.flush();
+    const auto bytes = fileContent.toUtf8();
+    if (tmpFile.write(bytes) != bytes.size() || !tmpFile.flush()) return ErrorCode::StorageError;
     tmpFile.close();
 
     qint64 fileSize = tmpFile.size();
@@ -102,9 +104,12 @@ ErrorCode DataManager::addRecord(int year, int month, int day,
     }
 
     // Now safe to atomically replace the target file
-    QFile::remove(targetPath);
-    QFile::rename(tmpPath, targetPath);
-
+    if ((QFile::exists(targetPath) && !QFile::remove(targetPath))
+        || !QFile::rename(tmpPath, targetPath)) return ErrorCode::StorageError;
+    const auto verified = mDbMgr->getIndexEntry(year, month, day);
+    if (!verified || verified->path != mFileMgr->buildRelativePath(year,month,day)
+        || verified->fileSize != QFileInfo(targetPath).size()) return ErrorCode::InternalError;
+    emit searchReady(year*10000+month*100+day);
     emit dataChanged(year, month, day);
     return ErrorCode::Success;
 }
@@ -200,6 +205,8 @@ ErrorCode DataManager::coverBatch(const QString &batchId, const QList<QDate> &da
     if (!pendingCoverageCompatible(*mDbMgr, batchId, dates, true))
         return ErrorCode::StorageError;
 
+    for (const auto &date : dates)
+        emit searchPreparing(date.year()*10000+date.month()*100+date.day(), QStringLiteral("sync"));
     for (const auto &date : dates) {
         const int y = date.year(), m = date.month(), d = date.day();
         const QString snapshotPath = mFileMgr->buildSnapshotPath(batchId, y, m, d);
@@ -236,8 +243,10 @@ ErrorCode DataManager::coverBatch(const QString &batchId, const QList<QDate> &da
     }
 
     mDbMgr->updateBatchStatus(batchId, Constants::BATCH_STATUS_DONE);
-    return mDbMgr->getBatchStatus(batchId) == Constants::BATCH_STATUS_DONE
-        ? ErrorCode::Success : ErrorCode::InternalError;
+    if (mDbMgr->getBatchStatus(batchId) != Constants::BATCH_STATUS_DONE) return ErrorCode::InternalError;
+    for (const auto &date : dates)
+        emit searchReady(date.year()*10000+date.month()*100+date.day());
+    return ErrorCode::Success;
 }
 
 QList<IndexEntry> DataManager::getUpdatedIndexForBatch(const QString &batchId)
@@ -280,6 +289,7 @@ bool DataManager::activateMigrationRoot(const QString &baseRoot,
     if (QThread::currentThread() != thread() || !mWriteGate.locked() || !commit) return false;
     // Before publishing, the active owner must release every SQLite handle.
     // A failed publication leaves data unavailable until verified recovery/retry.
+    emit searchRootChanging();
     mRootUsable = false;
     if (!mCheckpointComplete) {
         // A checkpoint might previously have closed the handle but failed
@@ -289,6 +299,7 @@ bool DataManager::activateMigrationRoot(const QString &baseRoot,
             return false;
         if (!mDbMgr->checkpointAndClose()) {
             mRootUsable = mDbMgr->isOpen();
+            if (mRootUsable) emit searchRootChanged(baseRoot);
             return false;
         }
         mCheckpointComplete = true;
@@ -298,6 +309,62 @@ bool DataManager::activateMigrationRoot(const QString &baseRoot,
     mFileMgr->rebindRoot(baseRoot);
     mRootUsable = true;
     mCheckpointComplete = false;
+    emit searchRootChanged(baseRoot);
+    return true;
+}
+
+bool DataManager::searchInventory(QMap<int,QString> &paths,QSet<int> &covering)
+{
+    paths.clear(); covering.clear();
+    if (!mRootUsable || mWriteGate.locked()) return false;
+    QList<QPair<QString,QString>> batches;
+    if (!mDbMgr->getCoveringBatches(batches)) return false;
+    for (const auto &batch : batches) {
+        for (const auto &value : batch.second.split(',')) {
+            const auto d=QDate::fromString(value,"yyyyMMdd");
+            if (!d.isValid()) return false;
+            covering.insert(d.year()*10000+d.month()*100+d.day());
+        }
+    }
+    QList<IndexEntry> entries;
+    if (!mDbMgr->getIndexOlderThan(QDate(10000,1,1),entries)) return false;
+    for (const auto &e:entries) {
+        const auto d=QDate(e.year,e.month,e.day);
+        if (!d.isValid() || e.year>9999 || e.year<1000
+            || QDir::fromNativeSeparators(e.path)!=mFileMgr->buildRelativePath(e.year,e.month,e.day))
+            return false;
+        const int key=e.year*10000+e.month*100+e.day;
+        const auto path=mFileMgr->buildAbsolutePath(e.year,e.month,e.day);
+        const QFileInfo actual(path);
+        if(!covering.contains(key) && (!actual.isFile()||actual.isSymLink()||actual.isJunction()
+            ||actual.size()!=e.fileSize))return false;
+        paths.insert(key,path);
+    }
+    return true;
+}
+
+bool DataManager::searchDayPath(int day,QString &path,bool &covering)
+{
+    path.clear();covering=false;
+    if (!mRootUsable || mWriteGate.locked()) return false;
+    const QDate d(day/10000,day/100%100,day%100);
+    if(!d.isValid()) return false;
+    QList<QPair<QString,QString>> batches;
+    if(!mDbMgr->getCoveringBatches(batches)) return false;
+    for(const auto &batch:batches)
+        if(batch.second.split(',').contains(d.toString("yyyyMMdd"))) covering=true;
+    QList<IndexEntry> entries;
+    if(!mDbMgr->getIndexByDates({d},entries)||entries.size()>1)return false;
+    if(entries.isEmpty()){
+        const QFileInfo actual(mFileMgr->buildAbsolutePath(d.year(),d.month(),d.day()));
+        if(!covering && (actual.exists()||actual.isSymLink()||actual.isJunction()))return false;
+        return true;
+    }
+    const auto &e=entries.first();
+    if(QDir::fromNativeSeparators(e.path)!=mFileMgr->buildRelativePath(d.year(),d.month(),d.day()))return false;
+    path=mFileMgr->buildAbsolutePath(d.year(),d.month(),d.day());
+    const QFileInfo actual(path);
+    if(!covering&&(!actual.isFile()||actual.isSymLink()||actual.isJunction()||actual.size()!=e.fileSize))return false;
     return true;
 }
 
@@ -320,8 +387,15 @@ bool DataManager::clearDate(int year, int month, int day)
     MigrationWriteGate::Write write(mWriteGate);
     if (!write) return false;
 
-    mFileMgr->deleteDailyFile(year, month, day);
+    QList<IndexEntry> before;
+    if (!mDbMgr->getIndexByDates({QDate(year,month,day)},before)) return false;
+    if (before.isEmpty() && !mFileMgr->existsDailyFile(year,month,day)) return true;
+    emit searchPreparing(year*10000+month*100+day, QStringLiteral("cleanup"));
+    if (!mFileMgr->deleteDailyFile(year, month, day)) return false;
     mDbMgr->removeIndexEntry(year, month, day);
+    QList<IndexEntry> remaining;
+    if (!mDbMgr->getIndexByDates({QDate(year,month,day)},remaining) || !remaining.isEmpty()) return false;
+    emit searchReady(year*10000+month*100+day);
     emit dataChanged(year, month, day);
     return true;
 }
@@ -334,7 +408,7 @@ bool DataManager::clearDateRange(const QDate &start, const QDate &end)
 
     QDate d = start;
     while (d <= end) {
-        clearDate(d.year(), d.month(), d.day());
+        if (!clearDate(d.year(), d.month(), d.day())) return false;
         d = d.addDays(1);
     }
     return true;
