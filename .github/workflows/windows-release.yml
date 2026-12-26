@@ -73,6 +73,40 @@ jobs:
           target: desktop
           arch: win64_msvc2022_64
 
+      - name: Isolate generated Qt installer log and assert clean checkout
+        shell: pwsh
+        run: |
+          $dirty = @(git -C "$env:GITHUB_WORKSPACE" status --porcelain=v1 --untracked-files=all)
+          if ($LASTEXITCODE -ne 0) { throw 'Cannot inspect checkout after Qt installation.' }
+          Write-Host 'Checkout status after Qt installation:'
+          if ($dirty.Count -eq 0) { Write-Host '(clean)' } else { $dirty | ForEach-Object { Write-Host $_ } }
+
+          # aqtinstall 3.3.0 writes this one relative logging.FileHandler file.
+          # Move only that exact untracked regular file; do not ignore or clean other changes.
+          if ($dirty.Count -eq 1 -and $dirty[0] -ceq '?? aqtinstall.log') {
+            $workspace = (Resolve-Path -LiteralPath $env:GITHUB_WORKSPACE).Path
+            $log = Join-Path $workspace 'aqtinstall.log'
+            if (!(Test-Path -LiteralPath $log -PathType Leaf)) { throw 'Expected Qt installer log is not a file.' }
+            $item = Get-Item -LiteralPath $log -Force
+            if ($item.Directory.FullName -ne $workspace -or ($item.Attributes -band [IO.FileAttributes]::ReparsePoint)) {
+              throw 'Unexpected Qt installer log path; not moving it.'
+            }
+            $to = Join-Path $env:RUNNER_TEMP ("justdid-aqtinstall-" + $env:GITHUB_RUN_ID + ".log")
+            if (Test-Path -LiteralPath $to) { throw 'Qt installer log destination already exists.' }
+            Move-Item -LiteralPath $log -Destination $to
+            Write-Host 'Preserved the generated Qt installer log outside the checkout.'
+          } elseif ($dirty.Count -ne 0) {
+            throw 'Unexpected checkout changes after Qt installation; refusing release build.'
+          }
+
+          $remaining = @(git -C "$env:GITHUB_WORKSPACE" status --porcelain=v1 --untracked-files=all)
+          if ($LASTEXITCODE -ne 0) { throw 'Cannot recheck release checkout.' }
+          if ($remaining.Count -ne 0) {
+            $remaining | ForEach-Object { Write-Host $_ }
+            throw 'Checkout is not clean before release build.'
+          }
+          Write-Host 'Checkout is clean before release build.'
+
       - name: Configure, build Release, run CTest and package
         shell: pwsh
         env:
