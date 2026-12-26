@@ -273,7 +273,8 @@ bool MigrationPackage::build(const QString &snapshotRoot, const QString &partsDi
 }
 
 bool MigrationPackage::extract(const Manifest &manifest, const QString &partsDir,
-                               const QString &freshStagingRoot, QString *error)
+                               const QString &freshStagingRoot, QString *error,
+                               const QString &retainedArchive)
 {
     if (!validManifest(manifest))
         return fail(error, "INVALID_MANIFEST");
@@ -281,6 +282,11 @@ bool MigrationPackage::extract(const Manifest &manifest, const QString &partsDir
         isLink(QFileInfo(partsDir)))
         return fail(error, "INVALID_PACKAGE_DESTINATION");
     const auto parent = QFileInfo(freshStagingRoot).absolutePath();
+    if (!retainedArchive.isEmpty() &&
+        (!freshDestination(retainedArchive) ||
+         QFileInfo(retainedArchive).absolutePath() != parent ||
+         QFileInfo(retainedArchive).absoluteFilePath() == QFileInfo(freshStagingRoot).absoluteFilePath()))
+        return fail(error, "INVALID_ARCHIVE_DESTINATION");
     if (!hasRoom(parent, manifest.archiveBytes + manifest.unpackedBytes))
         return fail(error, "INSUFFICIENT_STORAGE");
 
@@ -304,6 +310,8 @@ bool MigrationPackage::extract(const Manifest &manifest, const QString &partsDir
 
     if (!SnapshotArchive::extract(archive, staging, {manifest.unpackedBytes, manifest.fileCount}, error))
         return false;
+    if (!retainedArchive.isEmpty() && !QFile::rename(archive, retainedArchive))
+        return fail(error, "PACKAGE_WRITE_FAILED");
     if (!QDir().rename(staging, QFileInfo(freshStagingRoot).absoluteFilePath()))
         return fail(error, "PACKAGE_WRITE_FAILED");
     return true;

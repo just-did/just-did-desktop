@@ -379,7 +379,17 @@ Item {
                     visible: root.phase === "PREVIEW_READY"
                     text: qsTr("涉及 %1 天。确认前不会改动正在使用的数据。")
                         .arg(root.previewData.affectedDays ?? 0)
+                        + qsTr(" \u91cd\u53e0\u65e5\u671f %1 \u5929\u3002").arg(root.previewData.overlappingDays ?? 0)
                     color: theme.muted
+                }
+                Label {
+                    font.family: theme.face
+                    Layout.fillWidth: true
+                    wrapMode: Text.Wrap
+                    visible: root.phase === "PREVIEW_READY"
+                    textFormat: Text.PlainText
+                    text: qsTr("本机仅能根据保留的回执识别已导入的包。若曾清理迁移历史，同一备份或迁移数据可能再次合并，请在确认前核对预计条数。")
+                    color: theme.warning
                 }
                 Label {
                     font.family: theme.face

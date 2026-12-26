@@ -31,7 +31,19 @@ const QString marker = QStringLiteral("metadata/justdid-backup.json");
 struct Work {
     QString error, digest;
     QVariantMap info;
+    TransferData::Preview preview;
+    bool needsConfirmation = false;
 };
+void describePreview(QVariantMap &info, const TransferData::Preview &preview)
+{
+    const auto &count = preview.counts;
+    info["existing"] = count.existing;
+    info["added"] = count.added;
+    info["total"] = count.total;
+    info["affected"] = count.affectedDays;
+    info["overlappingDays"] = preview.overlappingDays;
+    info["overlappingBatches"] = count.overlappingBatches;
+}
 QString pathAt(const QString &base, const QString &relative)
 {
     return QDir(base).filePath(relative);
@@ -138,8 +150,7 @@ bool exportArchive(Work &w, const QString &active, const QString &root, const QS
     w.info["path"] = QDir::toNativeSeparators(output);
     return true;
 }
-bool buildImport(Work &w, const QString &active, const QString &task, const QString &candidate,
-                 const QString &input)
+bool buildImport(Work &w, const QString &active, const QString &task, const QString &input)
 {
     const auto archive = pathAt(task, "input.zip");
     const auto root = pathAt(task, "snapshot");
@@ -155,14 +166,10 @@ bool buildImport(Work &w, const QString &active, const QString &task, const QStr
         || !time.isValid() || w.digest.isEmpty() || w.digest != meta.value("payloadSha256").toString()) {
         w.error = "BACKUP_VERIFICATION_FAILED"; return false;
     }
-    TransferData::Counts count;
-    if (!TransferData::buildCandidate(active, root, candidate, &count, &w.error)) return false;
+    if (!TransferData::analyzeImport(active, root, &w.preview, &w.error)) return false;
     setDates(w, root);
     w.info["createdAt"] = time.toLocalTime().toString("yyyy-MM-dd HH:mm");
-    w.info["existing"] = count.existing;
-    w.info["added"] = count.added;
-    w.info["total"] = count.total;
-    w.info["affected"] = count.affectedDays;
+    describePreview(w.info, w.preview);
     return true;
 }
 }
@@ -239,7 +246,7 @@ void LocalBackup::start(const QUrl &url, bool importing)
     using Entry = MigrationWriteGate::Entry;
     const auto entry = mData.writeGate().enter(
         [&](bool &pending) { return mDb.hasPendingBatches(pending); }, [&] {
-            return mStore.saveTask(QJsonObject{{"taskId", id},
+            return mStore.saveTask(QJsonObject{{"schema", 2}, {"taskId", id},
                 {"role", importing ? "local-import" : "local-export"},
                 {"state", importing ? "VERIFYING" : "EXPORTING"}});
         });
@@ -258,8 +265,8 @@ void LocalBackup::start(const QUrl &url, bool importing)
         setState(released ? "error" : "blocked", tr(u8"无法建立备份暂存目录。")); return;
     }
     auto work = std::make_shared<Work>();
-    mWorker = QThread::create([work, active, task, candidate, path, importing] {
-        const bool ok = importing ? buildImport(*work, active, task, candidate, path)
+    mWorker = QThread::create([work, active, task, path, importing] {
+        const bool ok = importing ? buildImport(*work, active, task, path)
                                   : exportArchive(*work, active, pathAt(task, "snapshot"), path);
         if (!ok && work->error.isEmpty()) work->error = "BACKUP_OPERATION_FAILED";
     });
@@ -278,6 +285,16 @@ void LocalBackup::start(const QUrl &url, bool importing)
         mSummary = work->info;
         if (importing) {
             mHash = work->digest;
+            auto state = mStore.task();
+            state["state"] = "PREVIEW_READY";
+            state["confirmed"] = false;
+            state["backupHash"] = mHash;
+            state["activeDigest"] = work->preview.activeDigest;
+            state["snapshotDigest"] = work->preview.snapshotDigest;
+            state["preview"] = QJsonObject::fromVariantMap(mSummary);
+            if (!mStore.saveTask(state)) {
+                setState("blocked", QStringLiteral("PREVIEW_SAVE_FAILED")); return;
+            }
             setState("preview", tr(u8"请核对备份内容。合并会保留当前日报，并添加备份中的记录。"));
         } else {
             mOutput = path;
@@ -294,34 +311,108 @@ void LocalBackup::confirmImport()
 {
     if (!localAccessAllowed()) return;
 
-    if (mPhase != "preview" && mPhase != "retry") return;
-    setState("applying", tr(u8"正在启用合并后的数据…"));
-    QTimer::singleShot(0, this, &LocalBackup::activate);
+    if (busy() || (mPhase != "preview" && mPhase != "retry")) return;
+    if (mPhase == "retry") {
+        setState("applying", tr(u8"\u6b63\u5728\u6062\u590d\u5408\u5e76\u6570\u636e\u3002"));
+        QTimer::singleShot(0, this, &LocalBackup::activate);
+        return;
+    }
+    auto state = mStore.task();
+    const auto activeDigest = state.value("activeDigest").toString();
+    const auto snapshotDigest = state.value("snapshotDigest").toString();
+    const auto active = mStore.baseRoot();
+    const auto candidate = mStore.candidateRoot(mId);
+    const auto incoming = pathAt(mStore.taskDir(mId), "snapshot");
+    const auto hash = mHash;
+    if (activeDigest.isEmpty() || snapshotDigest.isEmpty() || hash.isEmpty() || candidate.isEmpty()) {
+        setState("blocked", QStringLiteral("INVALID_PREVIEW")); return;
+    }
+    state["state"] = "COMMITTING";
+    state["confirmed"] = true;
+    if (!mStore.saveTask(state)) {
+        setState("blocked", QStringLiteral("CONFIRMATION_SAVE_FAILED")); return;
+    }
+    const auto work = std::make_shared<Work>();
+    mWorker = QThread::create([work, active, incoming, candidate, activeDigest, snapshotDigest, hash] {
+        if (payloadDigest(incoming) != hash) {
+            work->error = "BACKUP_CHANGED"; return;
+        }
+        if (!TransferData::analyzeImport(active, incoming, &work->preview, &work->error)) return;
+        if (work->preview.snapshotDigest != snapshotDigest) {
+            work->error = "SNAPSHOT_CHANGED"; return;
+        }
+        if (work->preview.activeDigest != activeDigest) {
+            work->needsConfirmation = true; return;
+        }
+        if (!TransferData::buildCandidate(active, incoming, candidate, nullptr, &work->error)) {
+            if (work->error.isEmpty()) work->error = "MERGE_FAILED";
+            return;
+        }
+        TransferData::Preview recheck;
+        if (!TransferData::analyzeImport(active, incoming, &recheck, &work->error)
+            || recheck.activeDigest != activeDigest || recheck.snapshotDigest != snapshotDigest
+            || payloadDigest(incoming) != hash) {
+            if (work->error.isEmpty()) work->error = "DATA_CHANGED_DURING_MERGE";
+        }
+    });
+    connect(mWorker, &QThread::finished, this, [this, work] {
+        mWorker->deleteLater();
+        mWorker = nullptr;
+        if (!work->error.isEmpty()) {
+            setState("blocked", work->error); return;
+        }
+        if (work->needsConfirmation) {
+            describePreview(mSummary, work->preview);
+            auto refreshed = mStore.task();
+            refreshed["state"] = "PREVIEW_READY";
+            refreshed["confirmed"] = false;
+            refreshed["activeDigest"] = work->preview.activeDigest;
+            refreshed["snapshotDigest"] = work->preview.snapshotDigest;
+            refreshed["preview"] = QJsonObject::fromVariantMap(mSummary);
+            if (!mStore.saveTask(refreshed)) {
+                setState("blocked", QStringLiteral("PREVIEW_SAVE_FAILED")); return;
+            }
+            setState("preview", tr(u8"\u6570\u636e\u5df2\u53d8\u5316\uff0c\u8bf7\u91cd\u65b0\u786e\u8ba4\u5408\u5e76\u3002"));
+            return;
+        }
+        activate();
+    });
+    setState("applying", tr(u8"\u6b63\u5728\u5408\u5e76\u6570\u636e\u2026"));
+    mWorker->start();
 }
 void LocalBackup::activate()
 {
-    const auto candidate = mStore.candidateRoot(mId);
+    const auto base = mStore.baseRoot();
     QString error;
-    if (!mStore.hasPreparedCommit() && !mStore.prepareLocalCommit(mId, mHash, &error)) {
-        setState("preview", tr(u8"无法准备合并，原数据未改动。") + " " + error); return;
+    const bool retry = mActivationAttempted;
+    const bool hasReceipt = mStore.hasImportedBackup(mHash, &error);
+    if (!error.isEmpty()) {
+        setState(retry ? "retry" : "blocked", error); return;
     }
-    const bool activated = mData.activateMigrationRoot(candidate, [&] {
-        return mStore.completePreparedCommit(&error) && !mStore.isLocked()
-            && mStore.activeRoot() == candidate && mStore.hasImportedBackup(mHash, &error);
+    if (!retry && !hasReceipt && !mStore.hasPreparedCommit()
+        && !mStore.prepareLocalCommit(mId, mHash, &error)) {
+        setState("blocked", error); return;
+    }
+    mActivationAttempted = true;
+    const bool activated = mData.activateMigrationRoot(base, [&] {
+        if (mStore.hasPreparedCommit() && !mStore.completePreparedCommit(&error)) return false;
+        return !mStore.isLocked() && mStore.activeRoot() == base && mStore.hasImportedBackup(mHash, &error);
     });
     if (!activated) {
-        setState(mStore.hasPreparedCommit() ? "retry" : "blocked",
+        setState("retry",
                  tr(u8"合并未能启用，写入仍暂停。") + " " + error);
         return;
     }
+    mStore.finishCleanup();
     mId.clear(); mHash.clear();
+    mActivationAttempted = false;
     emit dataRootChanged();
     mData.writeGate().restore(false);
     setState("imported", tr(u8"合并成功，日报已刷新。"));
 }
 bool LocalBackup::canCancel() const
 {
-    return !busy() && locked() && !mStore.hasPreparedCommit();
+    return !busy() && locked() && !mStore.hasPreparedCommit() && !mActivationAttempted;
 }
 void LocalBackup::cancel()
 {

@@ -44,5 +44,6 @@ public:
                       const QString &exportId, Manifest &out, QString *error = nullptr,
                       const QDateTime &snapshotAt = {});
     static bool extract(const Manifest &manifest, const QString &partsDir,
-                        const QString &freshStagingRoot, QString *error = nullptr);
+                        const QString &freshStagingRoot, QString *error = nullptr,
+                        const QString &retainedArchive = {});
 };

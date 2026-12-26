@@ -17,6 +17,7 @@ public:
     QString message() const;
 
     Q_INVOKABLE void show(const QString &text);
+    void showFor(const QString &text, int milliseconds);
 
 signals:
     void messageChanged();

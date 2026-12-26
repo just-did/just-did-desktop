@@ -58,8 +58,34 @@ struct JobResult {
     bool ok = false;
     QString error;
     MP::Manifest manifest;
-    MigrationData::Counts counts{};
+    MigrationData::Preview preview{};
+    bool needsConfirmation = false;
 };
+bool archiveMatches(const QString &path, const MP::Manifest &manifest)
+{
+    const QFileInfo info(path);
+    if (!info.isFile() || info.isSymLink() || info.isJunction() || info.size() != manifest.archiveBytes)
+        return false;
+    QFile file(path);
+    QCryptographicHash hash(QCryptographicHash::Sha256);
+    return file.open(QIODevice::ReadOnly) && hash.addData(&file)
+        && file.size() == manifest.archiveBytes && hash.result().toHex() == manifest.archiveSha256;
+}
+QJsonObject previewObject(const MigrationData::Preview &p)
+{
+    const auto &c = p.counts;
+    return {{"existing", c.existing}, {"added", c.added}, {"total", c.total},
+            {"affectedDays", c.affectedDays}, {"overlappingBatches", c.overlappingBatches},
+            {"overlappingDays", p.overlappingDays}};
+}
+void recordPreview(QJsonObject &task, const MigrationData::Preview &p)
+{
+    task["preview"] = previewObject(p);
+    task["activeDigest"] = p.activeDigest;
+    task["snapshotDigest"] = p.snapshotDigest;
+    task["state"] = "PREVIEW_READY";
+    task["confirmed"] = false;
+}
 }
 MigrationSession::MigrationSession(MigrationStore &store, DataManager &data, DatabaseManager &db,
                                    QrSink sink, QObject *parent, NetworkSource networkSource)
@@ -69,10 +95,15 @@ MigrationSession::MigrationSession(MigrationStore &store, DataManager &data, Dat
     mNetworkCheck.setInterval(2000);
     connect(&mNetworkCheck, &QTimer::timeout, this, &MigrationSession::checkBoundNetwork);
     if (MigrationStore::localTask(mTask)) mTask = {};
-    if (mTask.isEmpty()) mReceipt = mStore.lastImportReceipt();
+    if (mTask.isEmpty()) {
+        QString receiptError;
+        mReceipt = mStore.lastImportReceipt(&receiptError);
+        if (!receiptError.isEmpty())
+            mMessage = QStringLiteral("\u8fc1\u79fb\u5386\u53f2\u56de\u6267\u5f02\u5e38\uff0c\u65e0\u6cd5\u663e\u793a\u4e0a\u6b21\u6210\u529f\u56de\u6267\u3002");
+    }
     else {
         loadManifest();
-        if (state() == "VERIFYING" || state() == "EXPORTING") {
+        if (state() == "VERIFYING" || state() == "EXPORTING" || state() == "COMMITTING") {
             auto resumed = mTask;
             resumed["state"] = state() == "VERIFYING"
                 && !QFileInfo::exists(mStore.candidateRoot(jobId())) ? "RECEIVING" : "FAILED";
@@ -139,7 +170,7 @@ void MigrationSession::begin(bool isExport)
 {
     if (locked() || mWorker || mStore.hasPreparedCommit() || serviceRunning()) return;
     const auto id = uuid();
-    QJsonObject task{{"taskId", id}, {"role", isExport ? "export" : "import"},
+    QJsonObject task{{"schema", 2}, {"taskId", id}, {"role", isExport ? "export" : "import"},
                      {"state", isExport ? "EXPORTING" : "RECEIVING"}};
     if (isExport) task["exportId"] = id;
     QString err;
@@ -374,7 +405,11 @@ void MigrationSession::cancel()
 {
     if (!localAccessAllowed()) return;
 
-    if (mTask.isEmpty() || mWorker || mStore.hasPreparedCommit()) return;
+    if (mTask.isEmpty() || mWorker || mStore.hasPreparedCommit()
+        || state() == "COMMITTING" || state() == "EXPORT_DELIVERED" || mActivationFailed) return;
+    const auto pending = mStore.task();
+    if (pending.value("taskId").toString() != jobId()
+        || pending.value("role") != mTask.value("role")) return;
     QString error;
     const auto abandoned = jobId();
     const auto onlyExport = exporting();
@@ -417,28 +452,47 @@ MigrationSession::Response MigrationSession::dispatch(const Request &req)
     if (req.route == Route::ImportStatus) return Http::json(200, status());
     if (req.route == Route::ExportReceipt) {
         const auto digest = decode(req.body).value("manifestHash").toString();
-        const auto prior = mStore.exportReceipt(req.taskId);
+        QString receiptError;
+        const auto prior = mStore.exportReceipt(req.taskId, &receiptError);
+        if (!receiptError.isEmpty()) return Http::error(503, "TEMPORARILY_UNAVAILABLE", true);
+        const auto pending = mStore.task();
+        const bool ownsExport = exporting() && jobId() == req.taskId
+            && pending.value("role").toString() == "export"
+            && pending.value("taskId").toString() == req.taskId;
         if (!prior.isEmpty()) {
             if (prior.value("manifestHash").toString() != digest) return Http::error(409, "MANIFEST_CONFLICT");
-            if (locked()) {
+            // An old export receipt can reach a still-running listener even
+            // after an unrelated local backup/migration has acquired the gate.
+            // Only finish the exact persisted export task.
+            if (ownsExport) {
                 if (!mStore.clearTask()) return Http::error(503, "TEMPORARILY_UNAVAILABLE", true);
+                mStore.discardTemporary(req.taskId, false);
                 mTask["state"] = "EXPORT_DELIVERED";
                 mData.writeGate().restore(false);
                 setNotice(QStringLiteral("手机已保存分卷，电脑可以继续记事。"));
             }
+            else if (pending.isEmpty() && !mStore.hasPreparedCommit())
+                mStore.discardTemporary(req.taskId, false); // Retry deferred cleanup.
             return Http::json(200, prior);
         }
         if (mRaw.isEmpty() || digest.toLatin1() != MP::manifestHash(mRaw)) return Http::error(409, "MANIFEST_CONFLICT");
+        // A missing historical receipt cannot be recreated from the stale
+        // listener once delivery has already completed.
+        if (!ownsExport || state() == "EXPORT_DELIVERED")
+            return Http::error(503, "TEMPORARILY_UNAVAILABLE", true);
         const QJsonObject receipt{{"exportId", req.taskId}, {"manifestHash", digest}, {"state", "EXPORT_DELIVERED"},
                                   {"receivedAt", QDateTime::currentDateTimeUtc().toString(Qt::ISODate)}};
         if (!mStore.saveExportReceipt(req.taskId, receipt)) return Http::error(503, "TEMPORARILY_UNAVAILABLE", true);
         if (!mStore.clearTask()) return Http::error(503, "TEMPORARILY_UNAVAILABLE", true);
+        mStore.discardTemporary(req.taskId, false);
         mTask["state"] = "EXPORT_DELIVERED";
         mData.writeGate().restore(false);
         setNotice(QStringLiteral("手机已保存分卷，电脑可以继续记事。"));
         return Http::json(200, receipt);
     }
     if (req.route == Route::ExportManifest || req.route == Route::ExportPart) {
+        if (state() == "EXPORT_DELIVERED" || !mStore.exportReceipt(req.taskId).isEmpty())
+            return Http::error(409, "EXPORT_ALREADY_DELIVERED");
         if (mRaw.isEmpty()) return Http::error(409, "EXPORT_NOT_READY", true);
         Response reply;
         if (req.route == Route::ExportManifest) {
@@ -476,7 +530,12 @@ MigrationSession::Response MigrationSession::dispatch(const Request &req)
         if (!receiptError.isEmpty()) return Http::error(500, "INTERNAL_ERROR");
         if (!prior.isEmpty()) {
             if (prior.value("manifestHash").toString() != text(digest)) return Http::error(409, "MANIFEST_CONFLICT");
+            const auto pending = mStore.task();
+            if (jobId() != req.taskId || pending.value("taskId").toString() != req.taskId
+                || pending.value("role").toString() != "import")
+                return Http::error(409, "INVALID_STATE");
             if (!mStore.clearTask()) return Http::error(503, "TEMPORARILY_UNAVAILABLE", true);
+            mStore.discardTemporary(req.taskId, false);
             mTask = {};
             mReceipt = prior;
             mData.writeGate().restore(false);
@@ -535,19 +594,18 @@ MigrationSession::Response MigrationSession::dispatch(const Request &req)
 }
 void MigrationSession::verifyPackage()
 {
-    const auto merged = mStore.candidateRoot(jobId());
-    const auto folder = path();
+    const auto snapshot = "snapshot-" + uuid();
+    const auto archiveName = snapshot + ".zip";
+    const auto archive = QDir(path()).filePath(archiveName);
+    const auto incoming = QDir(path()).filePath(snapshot);
     const auto active = mStore.activeRoot(), partPath = parts();
     const auto manifest = mManifest;
     const auto result = std::make_shared<JobResult>();
-    mWorker = QThread::create([merged, folder, active, partPath, manifest, result] {
-        QTemporaryDir staging(QDir(folder).filePath("import-XXXXXX"));
-        if (!staging.isValid()) { result->error = QStringLiteral("无法创建解包目录"); return; }
-        const auto incoming = staging.filePath("unpacked");
-        result->ok = MP::extract(manifest, partPath, incoming, &result->error)
-            && MigrationData::buildCandidate(active, incoming, merged, &result->counts, &result->error);
+    mWorker = QThread::create([incoming, archive, active, partPath, manifest, result] {
+        result->ok = MP::extract(manifest, partPath, incoming, &result->error, archive)
+            && MigrationData::analyzeImport(active, incoming, &result->preview, &result->error);
     });
-    connect(mWorker, &QThread::finished, this, [this, result] {
+    connect(mWorker, &QThread::finished, this, [this, result, snapshot, archiveName] {
         auto *finished = mWorker;
         mWorker = nullptr;
         finished->deleteLater();
@@ -564,11 +622,10 @@ void MigrationSession::verifyPackage()
             }
             return;
         }
-        const auto &c = result->counts;
         auto task = mTask;
-        task["preview"] = QJsonObject{{"existing", c.existing}, {"added", c.added}, {"total", c.total},
-                                    {"affectedDays", c.affectedDays}, {"overlappingBatches", c.overlappingBatches}};
-        task["state"] = "PREVIEW_READY";
+        task["snapshot"] = snapshot;
+        task["archive"] = archiveName;
+        recordPreview(task, result->preview);
         if (saveTask(task)) setNotice(QString());
     });
     mWorker->start();
@@ -577,7 +634,7 @@ void MigrationSession::activatePreparedImport()
 {
     const auto id = jobId();
     const auto exportId = mTask.value("exportId").toString();
-    const auto candidate = mStore.candidateRoot(id);
+    const auto base = mStore.baseRoot();
     const auto expectedHash = mTask.value("manifestHash").toString();
     QJsonObject completed;
     QString error;
@@ -586,27 +643,23 @@ void MigrationSession::activatePreparedImport()
     // query runs concurrently, and the migration worker is already finished.
     // Opening the candidate must succeed before the journal/receipt is committed.
     closeService();
-    const bool activated = !candidate.isEmpty() && mData.activateMigrationRoot(candidate, [&] {
+    const bool activated = !base.isEmpty() && mData.activateMigrationRoot(base, [&] {
         if (mStore.hasPreparedCommit() && !mStore.completePreparedCommit(&error))
             return false;
-        if (mStore.hasPreparedCommit() || mStore.isLocked() || mStore.activeRoot() != candidate)
+        if (mStore.hasPreparedCommit() || mStore.isLocked() || mStore.activeRoot() != base)
             return false;
         completed = mStore.receipt(exportId, &error);
         return error.isEmpty() && completed.value("importId").toString() == id
             && completed.value("manifestHash").toString() == expectedHash;
     });
     if (!activated) {
-        if (!mStore.hasPreparedCommit() && mStore.task().value("state").toString() == "FAILED") {
-            mTask = mStore.task();
-            setNotice(QStringLiteral("合并数据没有通过校验，未启用新数据。原有数据仍保留。"));
-        } else {
-            mActivationFailed = true;
-            setNotice(QStringLiteral("未能启用合并后的数据。写入仍暂停，可重试启用。")
-                      + (error.isEmpty() ? QString() : QStringLiteral(" ") + error));
-        }
+        mActivationFailed = true;
+        setNotice(QStringLiteral("\u672a\u80fd\u542f\u7528\u5408\u5e76\u540e\u7684\u6570\u636e\uff0c\u5199\u5165\u5df2\u6682\u505c\u3002\u8bf7\u91cd\u8bd5\u6216\u91cd\u65b0\u542f\u52a8\u3002")
+                  + (error.isEmpty() ? QString() : QStringLiteral(" ") + error));
         return;
     }
 
+    mStore.finishCleanup();
     mTask = {};
     mReceipt = completed;
     mRaw.clear();
@@ -631,18 +684,80 @@ void MigrationSession::confirmImport()
         return;
     }
     if (state() != "PREVIEW_READY" || mWorker || mStore.hasPreparedCommit()) return;
-    const QJsonObject receipt{{"importId", jobId()}, {"exportId", mTask.value("exportId")},
-                              {"manifestHash", mTask.value("manifestHash")}, {"state", "COMPLETED"},
-                              {"completedAt", QDateTime::currentDateTimeUtc().toString(Qt::ISODate)},
-                              {"counts", mTask.value("preview")}, {"partCount", mManifest.parts.size()}};
-    QString error;
-    if (!mStore.prepareCommit(jobId(), mTask.value("exportId").toString(),
-                              mTask.value("manifestHash").toString(), receipt, &error)) {
-        setNotice(QStringLiteral("未能准备合并切换：") + error);
+    const auto snapshot = mTask.value("snapshot").toString();
+    if (!snapshot.startsWith("snapshot-") || !MigrationStore::validId(snapshot.mid(9))) {
+        failure(QStringLiteral("INVALID_SNAPSHOT_REFERENCE"));
         return;
     }
-    mTask["state"] = "COMMITTING";
+    const auto archiveName = mTask.value("archive").toString();
+    if (archiveName != snapshot + ".zip" || mRaw.isEmpty()) {
+        failure(QStringLiteral("INVALID_ARCHIVE_REFERENCE"));
+        return;
+    }
+    const auto archive = QDir(path()).filePath(archiveName);
+    const auto manifest = mManifest;
+    const auto incoming = QDir(path()).filePath(snapshot);
+    const auto active = mStore.baseRoot();
+    const auto candidate = mStore.candidateRoot(jobId());
+    const auto activeDigest = mTask.value("activeDigest").toString();
+    const auto snapshotDigest = mTask.value("snapshotDigest").toString();
+    if (activeDigest.isEmpty() || snapshotDigest.isEmpty() || candidate.isEmpty()) {
+        failure(QStringLiteral("INVALID_PREVIEW"));
+        return;
+    }
+    auto task = mTask;
+    task["state"] = "COMMITTING";
+    task["confirmed"] = true;
+    if (!saveTask(task)) return;
     closeService();
-    setNotice(QStringLiteral("正在启用合并后的数据…"));
-    QTimer::singleShot(0, this, &MigrationSession::activatePreparedImport);
+    setNotice(QStringLiteral("\u6b63\u5728\u5408\u5e76\u6570\u636e\u2026"));
+
+    const auto result = std::make_shared<JobResult>();
+    mWorker = QThread::create([active, incoming, archive, manifest, candidate, activeDigest, snapshotDigest, result] {
+        if (!archiveMatches(archive, manifest)) {
+            result->error = "ARCHIVE_CHANGED"; return;
+        }
+        if (!MigrationData::analyzeImport(active, incoming, &result->preview, &result->error)) return;
+        if (result->preview.snapshotDigest != snapshotDigest) {
+            result->error = "SNAPSHOT_CHANGED"; return;
+        }
+        if (result->preview.activeDigest != activeDigest) {
+            result->needsConfirmation = result->ok = true; return;
+        }
+        result->ok = MigrationData::buildCandidate(active, incoming, candidate, nullptr, &result->error);
+        if (result->ok) {
+            MigrationData::Preview recheck;
+            result->ok = MigrationData::analyzeImport(active, incoming, &recheck, &result->error)
+                && recheck.activeDigest == activeDigest && recheck.snapshotDigest == snapshotDigest
+                && archiveMatches(archive, manifest);
+            if (!result->ok && result->error.isEmpty()) result->error = "DATA_CHANGED_DURING_MERGE";
+        }
+    });
+    connect(mWorker, &QThread::finished, this, [this, result] {
+        mWorker->deleteLater();
+        mWorker = nullptr;
+        if (!result->ok) {
+            failure(result->error); return;
+        }
+        if (result->needsConfirmation) {
+            auto refreshed = mTask;
+            recordPreview(refreshed, result->preview);
+            if (saveTask(refreshed)) {
+                pairing();
+                setNotice(QStringLiteral("\u6570\u636e\u5df2\u53d8\u5316\uff0c\u8bf7\u91cd\u65b0\u786e\u8ba4\u5408\u5e76\u3002"));
+            }
+            return;
+        }
+        const QJsonObject receipt{{"importId", jobId()}, {"exportId", mTask.value("exportId")},
+                                  {"manifestHash", mTask.value("manifestHash")}, {"state", "COMPLETED"},
+                                  {"completedAt", QDateTime::currentDateTimeUtc().toString(Qt::ISODate)},
+                                  {"counts", mTask.value("preview")}, {"partCount", mManifest.parts.size()}};
+        QString error;
+        if (!mStore.prepareCommit(jobId(), mTask.value("exportId").toString(),
+                                  mTask.value("manifestHash").toString(), receipt, &error)) {
+            failure(error); return;
+        }
+        activatePreparedImport();
+    });
+    mWorker->start();
 }

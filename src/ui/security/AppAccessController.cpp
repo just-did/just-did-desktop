@@ -99,6 +99,15 @@ AppAccessController::~AppAccessController() {
 void AppAccessController::attachWindow(QWindow *w) {
     if (!w)
         return;
+#ifdef Q_OS_WIN
+    // The startup migration choice and the main window have different HWNDs.
+    // Move session notifications to the current window instead of retaining
+    // a registration on the destroyed startup window.
+    if (mRegistered && mWindowId != w->winId()) {
+        WTSUnRegisterSessionNotification(reinterpret_cast<HWND>(mWindowId));
+        mRegistered = false;
+    }
+#endif
     mWindow = w;
     mWindowId = w->winId();
 #ifdef Q_OS_WIN

@@ -98,8 +98,18 @@ ScrollView {
                 if (root.phase === "exported") return date + range + "\n" + root.detail.path
                 return date + range + "\n" + qsTr("当前 %1 条 · 新增 %2 条 · 涉及 %3 天")
                     .arg(root.detail.existing).arg(root.detail.added).arg(root.detail.affected)
+                    + "\n" + qsTr("\u9884\u8ba1\u5408\u5e76\u540e %1 \u6761\uff0c\u91cd\u53e0 %2 \u5929\uff0c\u91cd\u53e0\u540c\u6b65\u6279\u6b21 %3")
+                        .arg(root.detail.total).arg(root.detail.overlappingDays ?? 0).arg(root.detail.overlappingBatches ?? 0)
             }
             color: theme.muted
+        }
+        Label {
+            Layout.fillWidth: true
+            visible: root.phase === "preview"
+            textFormat: Text.PlainText
+            wrapMode: Text.Wrap
+            text: qsTr("本机仅能根据保留的回执识别已导入的包。若曾清理迁移历史，同一备份或迁移数据可能再次合并，请在确认前核对预计条数。")
+            color: theme.warning
         }
         RowLayout {
             visible: (!!root.controller && root.controller.canCancel) || root.phase === "retry" || root.phase === "exported"

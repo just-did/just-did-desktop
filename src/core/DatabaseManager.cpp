@@ -36,34 +36,72 @@ void DatabaseManager::close()
     QSqlDatabase::removeDatabase(name);
 }
 
-bool DatabaseManager::rebindExisting(const QString &dbPath, const std::function<bool()> &commit)
+bool DatabaseManager::openExisting(const QString &dbPath, bool enableWal)
 {
+    close();
     const QFileInfo file(dbPath);
-    if (!mDb.isOpen() || !file.isFile() || file.isSymLink() || !commit) return false;
-    const auto name = "justdid-" + QUuid::createUuid().toString();
-    auto candidate = QSqlDatabase::addDatabase("QSQLITE", name);
-    candidate.setConnectOptions("QSQLITE_OPEN_URI");
-    // Opening with mode=rw cannot create a missing candidate. Do not migrate or
-    // change its journal before the prepared digest has been verified.
-    candidate.setDatabaseName(QString::fromLatin1(
+    if (!file.isFile() || file.isSymLink() || file.isJunction()) return false;
+    for (const auto &suffix : {QStringLiteral("-wal"), QStringLiteral("-shm"), QStringLiteral("-journal")}) {
+        const QFileInfo sidecar(dbPath + suffix);
+        if (sidecar.isSymLink() || sidecar.isJunction() ||
+            (sidecar.exists() && !sidecar.isFile())) return false;
+    }
+    mDb = QSqlDatabase::addDatabase("QSQLITE", "justdid-" + QUuid::createUuid().toString());
+    mDb.setConnectOptions("QSQLITE_OPEN_URI");
+    mDb.setDatabaseName(QString::fromLatin1(
         QUrl::fromLocalFile(file.absoluteFilePath()).toEncoded()) + "?mode=rw");
     bool ready = false;
-    if (candidate.open()) {
-        QSqlQuery query(candidate);
-        const bool hasIndex = query.exec("SELECT year, month, day, path, file_size, version FROM pc_daliy_report_index LIMIT 0");
-        const bool hasBatches = query.exec("SELECT batch_id, dates, status FROM pc_batch_records LIMIT 0");
-        ready = hasIndex && hasBatches;
+    if (mDb.open()) {
+        QSqlQuery query(mDb);
+        ready = query.exec("SELECT year, month, day, path, file_size, version FROM pc_daliy_report_index LIMIT 0")
+            && query.exec("SELECT batch_id, dates, status FROM pc_batch_records LIMIT 0");
+        if (ready && enableWal) {
+            ready = query.exec("PRAGMA journal_mode=WAL") && query.next()
+                && query.value(0).toString().compare("wal", Qt::CaseInsensitive) == 0;
+        }
     }
-    if (!ready || !commit()) {
-        candidate.close();
-        candidate = QSqlDatabase();
-        QSqlDatabase::removeDatabase(name);
+    if (!ready) close();
+    return ready;
+}
+
+bool DatabaseManager::checkpointAndClose(QString *error)
+{
+    const auto fail = [&](const QString &reason) {
+        if (error) *error = reason;
+        return false;
+    };
+    if (!mDb.isOpen()) return fail(QStringLiteral("DATABASE_NOT_OPEN"));
+    bool pending = false;
+    if (!hasPendingBatches(pending) || pending)
+        return fail(QStringLiteral("SYNC_BATCH_PENDING_OR_UNREADABLE"));
+    bool checkpointed = false;
+    {
+        QSqlQuery query(mDb);
+        checkpointed = query.exec("PRAGMA wal_checkpoint(TRUNCATE)") && query.next()
+            && query.value(0).toInt() == 0
+            && query.value(1).toInt() == query.value(2).toInt();
+    }
+    if (!checkpointed) return fail(QStringLiteral("DATABASE_CHECKPOINT_FAILED"));
+    const QString dbPath = QUrl(mDb.databaseName()).isLocalFile()
+        ? QUrl(mDb.databaseName()).toLocalFile() : mDb.databaseName();
+    close();
+    // A remaining WAL/journal may belong to another connection. Never unlink it.
+    for (const auto &suffix : {QStringLiteral("-wal"), QStringLiteral("-shm"), QStringLiteral("-journal")}) {
+        const QFileInfo sidecar(dbPath + suffix);
+        if (sidecar.exists() || sidecar.isSymLink() || sidecar.isJunction())
+            return fail(QStringLiteral("DATABASE_SIDECAR_REMAINS"));
+    }
+    return true;
+}
+
+bool DatabaseManager::checkpointExisting(const QString &dbPath, QString *error)
+{
+    DatabaseManager manager;
+    if (!manager.openExisting(dbPath, false)) {
+        if (error) *error = QStringLiteral("DATABASE_OPEN_EXISTING_FAILED");
         return false;
     }
-    close();
-    mDb = candidate;
-    setPragmas();
-    return true;
+    return manager.checkpointAndClose(error);
 }
 
 void DatabaseManager::setPragmas()
@@ -306,16 +344,23 @@ QStringList DatabaseManager::getBatchDates(const QString &batchId)
 QList<QPair<QString, QString>> DatabaseManager::getCoveringBatches()
 {
     QList<QPair<QString, QString>> result;
+    if (!getCoveringBatches(result)) return {};
+    return result;
+}
+
+bool DatabaseManager::getCoveringBatches(QList<QPair<QString, QString>> &out)
+{
+    out.clear();
     QSqlQuery query(mDb);
     query.prepare("SELECT batch_id, dates FROM pc_batch_records WHERE status=?");
     query.addBindValue(Constants::BATCH_STATUS_COVERING);
-
-    if (query.exec()) {
-        while (query.next()) {
-            result.append({query.value(0).toString(), query.value(1).toString()});
-        }
+    if (!query.exec()) return false;
+    while (query.next()) out.append({query.value(0).toString(), query.value(1).toString()});
+    if (query.lastError().isValid()) {
+        out.clear();
+        return false;
     }
-    return result;
+    return true;
 }
 
 bool DatabaseManager::hasPendingBatches(bool &out)
