@@ -188,6 +188,15 @@ try {
     $licenses = [IO.Directory]::CreateDirectory((Join-Path $stage 'licenses')).FullName
     Copy-Item -LiteralPath (Join-Path $repo 'scripts\release_audit.py') -Destination (Join-Path $licenses 'verify-package.py')
 
+    # Copy only the pinned offline dictionary/model required by JustDid.
+    # release_audit.py independently compares bytes to reviewed upstream sources.
+    $dictionary = [IO.Directory]::CreateDirectory((Join-Path $stage 'search-dictionary')).FullName
+    foreach ($name in 'jieba.dict.utf8', 'hmm_model.utf8') {
+        $resource = Join-Path $repo ('third_party\cppjieba\dict\' + $name)
+        Assert-File $resource
+        Copy-Item -LiteralPath $resource -Destination $dictionary
+    }
+
     $qml = Join-Path $stage 'qml'
     $qmlFiles = Get-ChildItem -LiteralPath $qmlSource -Filter '*.qml' -File -Recurse
     foreach ($file in $qmlFiles) {
@@ -228,7 +237,8 @@ try {
     $required = @(
         'JustDid.exe', 'Qt6Core.dll', 'Qt6Quick.dll', 'Qt6Qml.dll', 'Qt6Network.dll',
         'Qt6Gui.dll', 'Qt6Sql.dll', 'd3dcompiler_47.dll', 'platforms\qwindows.dll', 'sqldrivers\qsqlite.dll', 'tls\qschannelbackend.dll',
-        'qml\main.qml', 'qml\MainWindow.qml', 'qml\FloatingWindow.qml', 'qml\QtQuick\qmldir',
+        'search-dictionary\jieba.dict.utf8', 'search-dictionary\hmm_model.utf8',
+        'qml\main.qml', 'qml\MainWindow.qml', 'qml\FloatingWindow.qml', 'qml\SearchBox.qml', 'qml\QtQuick\qmldir',
         'qml\QtQuick\qtquick2plugin.dll', 'qml\QtQuick\Controls\qtquickcontrols2plugin.dll',
         'qml\QtQuick\Layouts\qquicklayoutsplugin.dll', 'msvcp140.dll', 'vcruntime140.dll', 'vcruntime140_1.dll'
     )

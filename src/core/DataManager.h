@@ -5,6 +5,7 @@
 #include <QList>
 #include <QDate>
 #include <QMap>
+#include <QSet>
 
 #include "MigrationWriteGate.h"
 #include "common/Types.h"
@@ -38,6 +39,9 @@ public:
     // 是否存在「覆盖中」批次（SQL 异常视为 false）
     bool hasPendingBatches();
     MigrationWriteGate &writeGate() { return mWriteGate; }
+    bool searchInventory(QMap<int,QString> &paths, QSet<int> &covering);
+    bool searchDayPath(int day, QString &path, bool &covering);
+    bool searchRootUsable() const { return mRootUsable; }
     bool activateMigrationRoot(const QString &baseRoot, const std::function<bool()> &commit);
     QList<DailyRecord> getDailyRecords(int year, int month, int day);
 
@@ -56,6 +60,10 @@ public:
     FetchResult fetchFiles(const QList<QDate> &dates);
 
 signals:
+    void searchPreparing(int day, const QString &reason);
+    void searchReady(int day);
+    void searchRootChanging();
+    void searchRootChanged(const QString &root);
     void dataChanged(int year, int month, int day);
 
 private:

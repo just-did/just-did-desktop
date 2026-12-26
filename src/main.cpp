@@ -25,6 +25,8 @@
 #include "ui/StartupErrorInfo.h"
 #include "core/AppCore.h"
 #include "core/DataManager.h"
+#include "core/SearchController.h"
+#include "ui/SearchSummaryFormatter.h"
 #include "service/ReportService.h"
 #include "service/LocalBackup.h"
 #include "service/SyncService.h"
@@ -44,6 +46,8 @@
 
 #ifdef JUSTDID_ISOLATED_ACCESS_TEST
 #include "../test/access_ui_driver.h"
+#include "../test/search_ui_driver.h"
+#include "core/RootManagementLock.h"
 #include <QFontDatabase>
 #endif
 
@@ -239,6 +243,21 @@ int main(int argc, char *argv[])
         QFile cfg("config.yml");
         if(!cfg.open(QIODevice::WriteOnly | QIODevice::NewOnly) || cfg.write("data-root: acceptance-data\n")<0) return -1;
     }
+    // Test-only seed/driver accepts only the designated isolated profile and
+    // its default root, never an existing arbitrary config/data-root override.
+    const bool searchUiTest=app.arguments().contains("--search-ui-test");
+    const bool searchSeedOnly=app.arguments().contains("--search-ui-seed-only");
+    if(searchUiTest||searchSeedOnly){
+        if(searchUiTest&&searchSeedOnly)return -1;
+        const QString root=QCoreApplication::applicationDirPath()+"/acceptance-data";
+        const auto kind=RootManagementLock::probe(root);
+        QFile cfg(policyDir+"/config.yml");
+        if(RootManagementLock::probe(policyDir)!=RootManagementLock::Entry::Directory
+            ||RootManagementLock::probe(cfg.fileName())!=RootManagementLock::Entry::RegularFile
+            ||(kind!=RootManagementLock::Entry::Directory&&kind!=RootManagementLock::Entry::Missing)
+            ||!cfg.open(QIODevice::ReadOnly)
+            ||cfg.readAll().replace("\r\n","\n")!="data-root: acceptance-data\n")return -1;
+    }
 #else
     const QString policyDir=QStandardPaths::writableLocation(QStandardPaths::GenericDataLocation)+"/JustDid";
 #endif
@@ -281,6 +300,48 @@ int main(int argc, char *argv[])
         return 0;
     }
 #endif
+#ifdef JUSTDID_ISOLATED_ACCESS_TEST
+    if(searchUiTest||searchSeedOnly){
+        const QString expected=QFileInfo(QCoreApplication::applicationDirPath()+"/acceptance-data").canonicalFilePath();
+        const QString actual=QFileInfo(appCore->migrationStore().baseRoot()).canonicalFilePath();
+        QString error;
+        if(expected.isEmpty()||actual.compare(expected,Qt::CaseInsensitive)!=0
+            ||!seedSearchUiTest(*appCore->dataManager(),&error)){
+            QFile failure("search-ui-seed-failure.txt");
+            if(failure.open(QIODevice::WriteOnly))failure.write(error.isEmpty()?QByteArrayLiteral("SEARCH_UI_ROOT_UNSAFE"):error.toUtf8());
+            appCore->shutdown();return -1;
+        }
+        if(searchSeedOnly){
+            const QStringList examples{
+                QStringLiteral("\u4eca\u5929\u4fee\u590d\u6570\u636e\u5e93\u8fc1\u79fb\u529f\u80fd\uff0c\u9a8c\u8bc1 Windows Hello \u4e0e SQLite FTS5"),
+                QStringLiteral("\u68c0\u67e5 Qt6.8.3 C++ \u641c\u7d22\u529f\u80fd\uff0c\u4fee\u590d\u6570\u636e\u5e93\u95ee\u9898"),
+                QStringLiteral("\u6574\u7406\u5907\u4efd\u5bfc\u5165\uff0c\u6570\u636e\u5e93\u4e0e\u8fc1\u79fb\u6d4b\u8bd5\u5206\u5f00\u5b8c\u6210"),
+                QStringLiteral("\u5b66\u4e60 C#\uff0c\u6392\u67e5 getPlanV2 \u63a5\u53e3\u4e0e HTTP 200"),
+                QStringLiteral("\u6d4b\u8bd5\u6b63\u5f0f\u65e5\u62a5\u641c\u7d22\uff0c\u5907\u4efd\u53ef\u91cd\u5efa")
+            };
+            bool ok=true;
+            for(int i=0;i<examples.size();++i)
+                ok=ok&&appCore->dataManager()->addRecord(2026,12,20+i,"09:15",examples[i])==ErrorCode::Success;
+            if(ok)ok=appCore->dataManager()->addRecord(2026,12,20,"10:20",QStringLiteral("\u4e0a\u5348\u5b8c\u6210\u4e86\u6570\u636e\u6574\u7406\u548c\u65e5\u5e38\u8bb0\u5f55\u3002\u968f\u540e\u4ed4\u7ec6\u68c0\u67e5\u4e86\u90e8\u7f72\u6d41\u7a0b\u3001\u68c0\u67e5\u8bb0\u5f55\u548c\u5386\u53f2\u6570\u636e\uff0c\u5173\u952e\u5b9a\u4f4d\u51fa\u73b0\u5728\u8fd9\u53e5\u7684\u4e2d\u95f4\u4f4d\u7f6e\uff0c\u9700\u8981\u8ba9\u641c\u7d22\u6458\u8981\u56f4\u7ed5\u5b83\u4f18\u5148\u622a\u53d6\u5e76\u4fdd\u7559\u8db3\u591f\u7684\u4e0a\u4e0b\u6587\uff0c\u800c\u4e0d\u662f\u663e\u793a\u524d\u9762\u7684\u5176\u4ed6\u53e5\u5b50\u3002\u6700\u540e\u5b8c\u6210\u9a8c\u6536\u3002"))==ErrorCode::Success;
+            if(ok)ok=appCore->dataManager()->addRecord(2026,12,21,"10:20",QStringLiteral("\u5148\u68c0\u67e5\u666e\u901a\u8bf4\u660e\u3002\u4f7f\u7528 Qt6.8.3\u3001C++ \u548c https://api.example.com/v1.2.3 \u6d4b\u8bd5\u6280\u672f\u8bcd\u4e0e\u53e5\u53f7\u5207\u5206\uff0c\u4e0d\u80fd\u8bef\u628a\u7f51\u5740\u6216\u7248\u672c\u53f7\u62c6\u6210\u4e0d\u540c\u53e5\u3002\u7ee7\u7eed\u8bb0\u5f55\u540e\u7eed\u5185\u5bb9\u3002"))==ErrorCode::Success;
+            if(ok)ok=appCore->dataManager()->addRecord(2026,12,23,"10:20",QStringLiteral("\u51c6\u5907\u4e00\u6bb5\u5f88\u957f\u7684\u4e2d\u6587\u53e5\u5b50\uff0c\u524d\u9762\u662f\u65e0\u5173\u8bf4\u660e\u3001\u91cd\u590d\u7684\u666e\u901a\u6587\u672c\u548c\u9a8c\u8bc1\u4e0a\u4e0b\u6587\u3001\u5148\u524d\u7684\u5de5\u4f5c\u5185\u5bb9\u4e0e\u6d4b\u8bd5\u6b65\u9aa4\uff0c\u4e2d\u95f4\u5b89\u5168\u9ad8\u4eae \U0001f469\u200d\U0001f4bb <img src=x> \u5fc5\u987b\u53ef\u89c1\u4e14\u6309\u5b57\u7d20\u622a\u65ad\uff0c\u540e\u9762\u7ee7\u7eed\u8bb0\u5f55\u5176\u4ed6\u5de5\u4f5c\u4fe1\u606f\u3001\u9a8c\u8bc1\u7ed3\u679c\u548c\u66f4\u591a\u7528\u4e8e\u663e\u793a\u5bbd\u5ea6\u622a\u65ad\u7684\u65e0\u5173\u6587\u672c\u3002\u4e0b\u4e00\u53e5\u4e0d\u5305\u542b\u5173\u952e\u8bcd\u3002"))==ErrorCode::Success;
+            if(ok){
+                // Real exporter; retain this synthetic external ZIP for the
+                // independent import acceptance target.
+                LocalBackup exporter(appCore->migrationStore(),*appCore->dataManager(),*appCore->databaseManager());
+                const auto zip=QCoreApplication::applicationDirPath()+"/synthetic-search-backup.zip";
+                if(QFile::exists(zip))ok=false;
+                else {
+                    exporter.exportTo(QUrl::fromLocalFile(zip));
+                    QElapsedTimer wait;wait.start();
+                    while(exporter.busy()&&wait.elapsed()<30000)QTest::qWait(15);
+                    ok=!exporter.busy()&&exporter.phase()=="exported"&&QFile::exists(zip);
+                }
+            }
+            appCore->shutdown();return ok?0:-1;
+        }
+    }
+#endif
     // Create service layer objects
     ReportService reportService(appCore->dataManager());
     reportService.setLocalAccessCheck(uiAllowed);
@@ -298,6 +359,11 @@ int main(int argc, char *argv[])
     StorageViewModel storageVM(&reportService);
     StorageCleanupViewModel storageCleanupVM(&reportService);
     ToastViewModel toastVM;
+    SearchController searchController(*appCore->dataManager(),appCore->migrationStore().baseRoot());
+    SearchSummaryFormatter searchSummaryFormatter;
+    searchController.setLocked(access.locked());
+    QObject::connect(&access,&AppAccessController::lockedChanged,&searchController,
+                     [&]{searchController.setLocked(access.locked());});
     // QR code image provider
     QRCodeProvider *qrProvider = new QRCodeProvider();
 
@@ -331,6 +397,9 @@ int main(int argc, char *argv[])
     QObject::connect(&migrationVM, &MigrationSession::dataRootChanged, &app, refreshDataViews);
     QObject::connect(&backupVM, &LocalBackup::dataRootChanged, &app, refreshDataViews);
     QObject::connect(&backupVM, &LocalBackup::changed, &migrationVM, &MigrationSession::changed);
+    const auto resumeSearch = [&]{QTimer::singleShot(0,&searchController,&SearchController::resumeIfNeeded);};
+    QObject::connect(&backupVM,&LocalBackup::changed,&searchController,resumeSearch);
+    QObject::connect(&migrationVM,&MigrationSession::changed,&searchController,resumeSearch);
 
     // Find QML directory relative to executable
     QString qmlDir = QCoreApplication::applicationDirPath() + "/qml";
@@ -346,6 +415,8 @@ int main(int argc, char *argv[])
     engine.rootContext()->setContextProperty("storageVM", &storageVM);
     engine.rootContext()->setContextProperty("storageCleanupVM", &storageCleanupVM);
     engine.rootContext()->setContextProperty("toastVM", &toastVM);
+    engine.rootContext()->setContextProperty("searchController",&searchController);
+    engine.rootContext()->setContextProperty("searchSummaryFormatter",&searchSummaryFormatter);
     engine.rootContext()->setContextProperty("connectionVM", &connectionVM);
     engine.rootContext()->setContextProperty("calendarModel", &calendarModel);
     engine.rootContext()->setContextProperty("recordListModel", &recordListModel);
@@ -408,8 +479,9 @@ int main(int argc, char *argv[])
     // 与提交接口共用同步锁；失败批次 toast 提示 1 秒，无需用户操作。
     // UI 刷新由 dataChanged 接线统一处理（恢复产生的变更会自动触发）。
     QTimer::singleShot(0, &app, [&]() {
-        if (migrationVM.locked()) return;
+        if (migrationVM.locked()) { searchController.start(); return; }
         const QStringList failed = syncService.recoverPendingBatches();
+        searchController.start();
         if (!failed.isEmpty()) {
             toastVM.show(QString("%1 个批次恢复失败，无需操作").arg(failed.size()));
         }
@@ -464,6 +536,9 @@ int main(int argc, char *argv[])
     }
 
 #ifdef JUSTDID_ISOLATED_ACCESS_TEST
+    if(searchUiTest) QTimer::singleShot(0,&app,[&]{
+        app.exit(runSearchUiTest(app,engine,searchController,*appCore->dataManager(),timelineVM,access));
+    });
     for(const auto &arg:app.arguments()) {
         if (arg == "--legacy-auto-notice-check" || arg == "--legacy-auto-notice-absent") {
             QTimer::singleShot(0, &app, [&, arg] {
@@ -523,6 +598,7 @@ int main(int argc, char *argv[])
     }
 #endif
     int ret = app.exec();
+    searchController.shutdown();
     appCore->shutdown();
     return ret;
 }

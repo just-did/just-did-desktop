@@ -29,3 +29,5 @@ add_custom_command(TARGET JustDid POST_BUILD
         "$<TARGET_FILE_DIR:JustDid>/qml"
     COMMENT "Copying QML files to output directory"
 )
+
+justdid_copy_search_dictionary(JustDid)

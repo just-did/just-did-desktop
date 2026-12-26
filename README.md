@@ -4,6 +4,7 @@
 
 ## 版本更新
 
+- **桌面端 v1.2.7**：新增本地日报全文搜索（中英文分词、按日匹配、高亮摘要和相关度 Top30）；独立可重建索引不改变现有日报、同步和迁移格式。[完整版本说明](docs/releases/v1.2.7.md)
 - **桌面端 v1.2.6**：迁移状态、回执与独占锁统一到配置数据根内部；已完成的数据根可整体搬迁并保留历史，正常使用不再要求父目录可写。旧版已完成历史安全归位，异常数据与历史冲突仍保守阻断，日常同步与 Android v1.2.3 协议不变。[完整更新说明](docs/releases/v1.2.6.md)
 - **桌面端 v1.2.5**：扫码迁移与备份导入改为预览后确认合并，完成后恢复配置数据根并加强异常恢复、旧版归位与启动安全保护；日常同步改用 Qt Network + MIT llhttp，保持 Android v1.2.3 协议兼容，补齐发行许可告示及对应源码资产。[完整更新说明](docs/releases/v1.2.5.md)
 
@@ -11,6 +12,7 @@
 
 - **悬浮输入窗**：屏幕右侧始终置顶的快捷记录窗口，未激活时缩起、单击展开输入、双击唤起主窗口
 - **完整管理界面**：日历视图（有记录的日期带绿点）+ 时间线查看 + 存储统计与管理（按周/月/年阈值批量清理，带确认门槛）
+- **日报搜索**：主窗口输入关键词，按相关度显示最多 30 个匹配日期并高亮单行摘要；点击日期打开正式日报。首次使用、批量同步及迁移/备份导入后可手动更新待处理索引。[详细设计与边界](docs/issue-22-diary-search.md)
 - **扫码连接**：主界面显示局域网二维码，手机端扫码即可获取服务地址
 - **HTTP 同步服务**：4 个 REST 接口（存活探测 / 提交 / 拉取 / 索引拉取），支持手机端数据互通
 - **两阶段同步**：提交先「暂存」再「覆盖」，任一步失败可断点续跑；按批 ID 幂等，重复提交直接返回成功
@@ -63,7 +65,7 @@
 | 组件 | 用途 |
 |------|------|
 | C++17 | 主语言 |
-| Qt 6.8（Core / Quick / Network / Sql / HttpServer） | UI + 网络 + SQLite + HTTP 服务 |
+| Qt 6.8.3（Core / Quick / Network / Sql） | UI + 网络 + SQLite + HTTP 服务 |
 | CMake 3.20+ | 构建 |
 | SQLite | 日历索引与同步批次状态 |
 | yaml-cpp | 配置文件解析 |
@@ -178,6 +180,7 @@ powershell -ExecutionPolicy Bypass -File scripts/package.ps1 -RunTests -QtRoot D
     just_do.db             # SQLite 索引
     .justdid.lock          # 运行期间的数据根独占锁
     .justdid/              # 迁移状态、回执及任务暂存
+      search/index.sqlite # 可重建的本地全文索引与待更新队列
   logs/
     just-did.log           # 运行日志（4MB 滚动）
   config.yml               # 配置文件（端口、窗口位置、data-root 等）
@@ -187,6 +190,7 @@ powershell -ExecutionPolicy Bypass -File scripts/package.ps1 -RunTests -QtRoot D
 - 迁移管理文件位于数据根内。已完成且退出应用后可整体搬迁数据根并保留历史；运行或迁移过程中不要删管理目录/锁。新旧版本不可并发使用同一数据根，详见 [Issue #20 数据根管理文件](docs/issue-20-root-management-files.md)。
 - 日报文件格式：`HH:MM` 开头的时间块，块内多条记录直接换行，块间空行分隔；记录按时间递增排序
 - SQLite 仅存索引：日历索引表（日期、路径、大小、乐观锁版本）与同步批次表（批 ID、受影响日期、状态）；**日历视图只查索引，点击具体日期才读文件**，内容与索引分离
+- 全文索引位于 `.justdid/search/`，包含可重建的日报正文副本和词元，不是第二权威数据源，不随迁移/备份 ZIP 发送。首次更新或批量收集后通过主窗口“更新索引”处理待更新日期；退出应用后如需降级，应先备份完整数据根，并确认无未完成任务，再将该独立搜索子目录移至外部备份位置。不要删除整个 `.justdid/`。
 - **隐私声明：所有数据只保存在你自己的电脑上**，应用不包含任何数据上传逻辑
 
 ## 许可证
@@ -199,6 +203,7 @@ powershell -ExecutionPolicy Bypass -File scripts/package.ps1 -RunTests -QtRoot D
 |------|--------|
 | Qt 6.8.3 基础模块（Qt Network/Quick/SQL/SVG 等） | LGPL-3.0 选项；实际文件、SBOM 和对应源码见发行资产 |
 | llhttp 9.5.0 | MIT；替换 Qt HTTP Server 作为 HTTP 解析器 |
+| CppJieba 5.6.7 / limonp 1.0.2 | MIT（固定源码、随附词典/模型、许可和已知来源边界见对应源码 ZIP） |
 | yaml-cpp | MIT |
 | minizip-ng（含 zlib） | zlib License |
 | qrcodegen（Project Nayuki） | MIT |

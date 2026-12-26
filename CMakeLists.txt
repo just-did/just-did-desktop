@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.20)
-project(JustDid VERSION 1.2.6 LANGUAGES C CXX)
+project(JustDid VERSION 1.2.7 LANGUAGES C CXX)
 
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -65,6 +65,70 @@ add_library(justdid_llhttp STATIC
 )
 set_target_properties(justdid_llhttp PROPERTIES AUTOMOC OFF AUTORCC OFF C_STANDARD 99)
 target_include_directories(justdid_llhttp PUBLIC third_party/llhttp/include)
+
+# CppJieba v5.6.7 and its exact limonp gitlink; only the reviewed source
+# subset is present. The release gate also verifies every file against its
+# pinned original upstream archive; no download is needed for normal builds.
+set(JUSTDID_JIEBA_ROOT "${CMAKE_CURRENT_SOURCE_DIR}/third_party/cppjieba")
+file(READ "${JUSTDID_JIEBA_ROOT}/UPSTREAM.json" JUSTDID_JIEBA_UPSTREAM)
+string(JSON JIEBA_SCHEMA GET "${JUSTDID_JIEBA_UPSTREAM}" schema)
+string(JSON JIEBA_COMMIT GET "${JUSTDID_JIEBA_UPSTREAM}" archives cppjieba commit)
+string(JSON JIEBA_ARCHIVE GET "${JUSTDID_JIEBA_UPSTREAM}" archives cppjieba sha256)
+string(JSON LIMONP_COMMIT GET "${JUSTDID_JIEBA_UPSTREAM}" archives limonp commit)
+string(JSON LIMONP_ARCHIVE GET "${JUSTDID_JIEBA_UPSTREAM}" archives limonp sha256)
+if(NOT JIEBA_SCHEMA EQUAL 1 OR
+   NOT JIEBA_COMMIT STREQUAL "b3602bef7d1f67521a61788a74fb5801a0e62cd3" OR
+   NOT JIEBA_ARCHIVE STREQUAL "71dbdd893a2e1336ea3e8d4e580669dbcf2fd5bbb0618dba3dd2689092efcef3" OR
+   NOT LIMONP_COMMIT STREQUAL "9d74077dfcdf8073536c97a00bb79d7a3c3fdaba" OR
+   NOT LIMONP_ARCHIVE STREQUAL "2fff67ade507900ab7acb3c630b7b91232ff882f1b6240990875056befaa731b")
+    message(FATAL_ERROR "Unexpected offline segmentation upstream pin")
+endif()
+set(JIEBA_REQUIRED LICENSE LICENSE-limonp dict/jieba.dict.utf8 dict/hmm_model.utf8)
+foreach(header IN ITEMS DictTrie FullSegment HMMModel HMMSegment MixSegment MPSegment PosTagger PreFilter QuerySegment SegmentBase SegmentTagged Trie Unicode UnicodeFile)
+    list(APPEND JIEBA_REQUIRED "include/cppjieba/${header}.hpp")
+endforeach()
+foreach(header IN ITEMS Logging LocalVector StdExtension StringUtil)
+    list(APPEND JIEBA_REQUIRED "include/limonp/${header}.hpp")
+endforeach()
+list(SORT JIEBA_REQUIRED)
+string(JSON JIEBA_COUNT LENGTH "${JUSTDID_JIEBA_UPSTREAM}" files)
+if(NOT JIEBA_COUNT EQUAL 22)
+    message(FATAL_ERROR "Unexpected offline segmentation inventory length")
+endif()
+math(EXPR JIEBA_LAST "${JIEBA_COUNT} - 1")
+set(JIEBA_REVIEWED)
+foreach(i RANGE 0 ${JIEBA_LAST})
+    string(JSON rel GET "${JUSTDID_JIEBA_UPSTREAM}" files ${i} path)
+    string(JSON digest GET "${JUSTDID_JIEBA_UPSTREAM}" files ${i} sha256)
+    if(NOT rel IN_LIST JIEBA_REQUIRED OR IS_SYMLINK "${JUSTDID_JIEBA_ROOT}/${rel}")
+        message(FATAL_ERROR "Unexpected offline segmentation source file: ${rel}")
+    endif()
+    file(SHA256 "${JUSTDID_JIEBA_ROOT}/${rel}" actual)
+    if(NOT actual STREQUAL digest)
+        message(FATAL_ERROR "Offline segmentation source integrity mismatch: ${rel}")
+    endif()
+    list(APPEND JIEBA_REVIEWED "${rel}")
+endforeach()
+list(SORT JIEBA_REVIEWED)
+file(GLOB_RECURSE JIEBA_ACTUAL RELATIVE "${JUSTDID_JIEBA_ROOT}" LIST_DIRECTORIES FALSE "${JUSTDID_JIEBA_ROOT}/*")
+list(REMOVE_ITEM JIEBA_ACTUAL "UPSTREAM.json")
+list(SORT JIEBA_ACTUAL)
+if(NOT JIEBA_REVIEWED STREQUAL JIEBA_REQUIRED OR NOT JIEBA_ACTUAL STREQUAL JIEBA_REQUIRED)
+    message(FATAL_ERROR "Offline segmentation vendor inventory differs from reviewed files")
+endif()
+
+# Copy only the verified runtime resources; never use a machine-global dictionary.
+function(justdid_copy_search_dictionary target)
+    add_custom_command(TARGET ${target} POST_BUILD
+        COMMAND ${CMAKE_COMMAND} -E make_directory "$<TARGET_FILE_DIR:${target}>/search-dictionary"
+        COMMAND ${CMAKE_COMMAND} -E copy_if_different
+            "${CMAKE_SOURCE_DIR}/third_party/cppjieba/dict/jieba.dict.utf8"
+            "${CMAKE_SOURCE_DIR}/third_party/cppjieba/dict/hmm_model.utf8"
+            "$<TARGET_FILE_DIR:${target}>/search-dictionary"
+        VERBATIM
+        COMMENT "Copying pinned offline search dictionary"
+    )
+endfunction()
 
 add_subdirectory(src)
 

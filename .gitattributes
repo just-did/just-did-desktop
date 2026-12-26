@@ -6,3 +6,19 @@ third_party/llhttp/README.md whitespace=-blank-at-eol
 third_party/llhttp/src/llhttp.c whitespace=-blank-at-eol
 # Our provenance metadata is ordinary canonical LF text, not an upstream blob.
 third_party/llhttp/UPSTREAM.json text eol=lf
+
+# Keep exact upstream segmentation source and dictionary bytes.
+third_party/cppjieba/** -text
+third_party/cppjieba/UPSTREAM.json text eol=lf
+
+# Preserve intentional trailing spaces only in these audited upstream blobs.
+third_party/cppjieba/include/cppjieba/FullSegment.hpp whitespace=-blank-at-eol
+third_party/cppjieba/include/cppjieba/HMMModel.hpp whitespace=-blank-at-eol
+third_party/cppjieba/include/cppjieba/HMMSegment.hpp whitespace=-blank-at-eol
+third_party/cppjieba/include/cppjieba/MixSegment.hpp whitespace=-blank-at-eol
+third_party/cppjieba/include/cppjieba/MPSegment.hpp whitespace=-blank-at-eol
+third_party/cppjieba/include/cppjieba/PreFilter.hpp whitespace=-blank-at-eol
+third_party/cppjieba/include/cppjieba/Trie.hpp whitespace=-blank-at-eol
+third_party/cppjieba/include/cppjieba/Unicode.hpp whitespace=-blank-at-eol
+third_party/cppjieba/include/limonp/Logging.hpp whitespace=-blank-at-eol
+third_party/cppjieba/include/limonp/StringUtil.hpp whitespace=-blank-at-eol

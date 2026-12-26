@@ -233,6 +233,7 @@ bool MigrationStore::validateInternalState(QString *error) const
                               "legacy-adoption.json"};
     for (const auto &name : QDir(mStateDir).entryList(QDir::AllEntries | QDir::Hidden
                                                    | QDir::System | QDir::NoDotAndDotDot)) {
+        if (name == "search") continue; // disposable cache validated by SearchController only
         const auto path = QDir(mStateDir).filePath(name);
         const auto entry = RootManagementLock::probe(path);
         if (directories.contains(name)) {

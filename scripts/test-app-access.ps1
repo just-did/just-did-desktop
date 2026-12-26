@@ -5,11 +5,12 @@ $ErrorActionPreference='Stop'
 $exe=(Resolve-Path -LiteralPath $PreviewExe).Path
 if ([IO.Path]::GetFileName($exe) -ne 'JustDidAccessPreview.exe') { throw 'Expected JustDidAccessPreview.exe' }
 $runtime=Split-Path -Parent $exe
-foreach ($required in @('qml\main.qml','qml\AccessSettings.qml','Qt6Core.dll','platforms\qoffscreen.dll','sqldrivers\qsqlite.dll')) {
+foreach ($required in @('qml\main.qml','qml\AccessSettings.qml','Qt6Core.dll','platforms\qoffscreen.dll','sqldrivers\qsqlite.dll','search-dictionary\jieba.dict.utf8','search-dictionary\hmm_model.utf8')) {
     if (!(Test-Path -LiteralPath (Join-Path $runtime $required) -PathType Leaf)) { throw "Incomplete deployed preview: $required" }
 }
 $run=(New-Item -ItemType Directory -Path (Join-Path (Split-Path -Parent $runtime) ('ui-smoke-'+[guid]::NewGuid().ToString('N').Substring(0,8)))).FullName
 Copy-Item -LiteralPath $exe -Destination $run
+Copy-Item -LiteralPath (Join-Path $runtime 'search-dictionary') -Destination $run -Recurse
 $qml=(New-Item -ItemType Directory -Path (Join-Path $run 'qml')).FullName
 $deployedQml=Join-Path $runtime 'qml'
 Get-ChildItem -LiteralPath $deployedQml -Filter '*.qml' -File | Copy-Item -Destination $qml

@@ -3,6 +3,7 @@ import argparse
 import datetime
 import uuid
 import hashlib
+import io
 import json
 import os
 import posixpath
@@ -67,6 +68,37 @@ MESA_LIMITATION = ("Exact 2016 Qt patched build recipe/source not available; sou
     "not the exact corresponding source of this binary. Qt identifies the Windows prebuilt as MIT/Boost; "
     "LLVM 3.6.2 identifies NCSA and additional permissive terms. Binary redistribution requires notice "
     "preservation, not LGPL-style corresponding source. No guarantee of legal compliance is implied.")
+# Offline Jieba segmentation: exact committed upstream source subset only.
+JIEBA_ARCHIVES = {
+    "cppjieba": {
+        "version": "v5.6.7", "commit": "b3602bef7d1f67521a61788a74fb5801a0e62cd3",
+        "url": "https://codeload.github.com/yanyiwu/cppjieba/tar.gz/b3602bef7d1f67521a61788a74fb5801a0e62cd3",
+        "sha256": "71dbdd893a2e1336ea3e8d4e580669dbcf2fd5bbb0618dba3dd2689092efcef3",
+    },
+    "limonp": {
+        "version": "v1.0.2", "commit": "9d74077dfcdf8073536c97a00bb79d7a3c3fdaba",
+        "url": "https://codeload.github.com/yanyiwu/limonp/tar.gz/9d74077dfcdf8073536c97a00bb79d7a3c3fdaba",
+        "sha256": "2fff67ade507900ab7acb3c630b7b91232ff882f1b6240990875056befaa731b",
+    },
+}
+JIEBA_DICTIONARY = {
+    "jieba.dict.utf8": "6f7d4350e8861ef4139b2e3a6fad05430c19ae71f4b8378190edecac8aae2e6a",
+    "hmm_model.utf8": "f17790586ac86dd048c8adffed052c4bd2b28ed0682972c1275e59040c0589a7",
+}
+JIEBA_LICENSES = {"LICENSE": "cppjieba-LICENSE.txt", "LICENSE-limonp": "limonp-LICENSE.txt"}
+JIEBA_HEADERS = {
+    "cppjieba": ("DictTrie FullSegment HMMModel HMMSegment MixSegment MPSegment PosTagger "
+                 "PreFilter QuerySegment SegmentBase SegmentTagged Trie Unicode UnicodeFile").split(),
+    "limonp": "Logging LocalVector StdExtension StringUtil".split(),
+}
+JIEBA_LIMITATION = (
+    "The pinned upstream repositories mark their distribution MIT; the exact two UTF-8 "
+    "dictionary/model files are supplied by CppJieba under that repository license. "
+    "No independent earlier training-data provenance was established. Only reviewed "
+    "used headers, those runtime assets and the upstream licenses are redistributed; "
+    "upstream examples, benchmarks, test corpora and keyword extraction data are omitted."
+)
+
 FORBIDDEN = ("qt6httpserver", "qt6websockets", "qthttpserver", "qtwebsockets")
 CRT = set(("concrt140.dll msvcp140.dll msvcp140_1.dll msvcp140_2.dll "
            "msvcp140_atomic_wait.dll msvcp140_codecvt_ids.dll vccorlib140.dll "
@@ -357,6 +389,113 @@ def compare_archive_tree(root,archive):
     require(found==actual_paths,f"Unexpected local dependency files: {sorted(actual_paths-found)}")
     return {"verifiedFiles":len(found),"crlfOnlyFiles":changed_endings}
 
+def jieba_inventory(info):
+    require(info.get("schema")==1 and info.get("license")=="MIT"
+            and info.get("archives")==JIEBA_ARCHIVES,"Unknown offline segmentation source pins")
+    expected={"LICENSE":("cppjieba","LICENSE"),"LICENSE-limonp":("limonp","LICENSE")}
+    expected.update({"dict/"+name:("cppjieba","dict/"+name) for name in JIEBA_DICTIONARY})
+    for component,headers in JIEBA_HEADERS.items():
+        for header in headers:
+            rel=f"include/{component}/{header}.hpp"
+            expected[rel]=(component,rel)
+    records={}
+    for entry in info.get("files",[]):
+        rel=entry.get("path")
+        require(rel in expected and rel not in records,"Unknown/duplicate segmentation source path")
+        component,upstream=expected[rel]
+        member=f"{component}-{JIEBA_ARCHIVES[component]['commit']}/{upstream}"
+        require(entry.get("archive")==component and entry.get("member")==member
+                and re.fullmatch("[a-f0-9]{64}",entry.get("sha256","")) is not None,
+                "Invalid segmentation archive member metadata")
+        records[rel]=entry
+    require(set(records)==set(expected),"Incomplete offline segmentation source inventory")
+    for name,digest in JIEBA_DICTIONARY.items():
+        require(records["dict/"+name]["sha256"]==digest,"Unreviewed segmentation dictionary revision")
+    return records
+
+def jieba_runtime(stage,records):
+    folder=stage/"search-dictionary"
+    require(folder.is_dir() and not folder.is_symlink(),"Missing offline segmentation resources")
+    require({p.name for p in folder.iterdir()}==set(JIEBA_DICTIONARY),"Unexpected segmentation runtime inventory")
+    for name,digest in JIEBA_DICTIONARY.items():
+        p=folder/name
+        require(p.is_file() and not p.is_symlink()
+                and sha(p)==digest==records["dict/"+name]["sha256"],
+                "Offline segmentation runtime source mismatch: "+name)
+
+def audit_jieba(repo,stage,licenses,cache,source_stage,source_records):
+    vendor=repo/"third_party/cppjieba"
+    info=json.loads((vendor/"UPSTREAM.json").read_text(encoding="utf-8"))
+    records=jieba_inventory(info)
+    actual={p.relative_to(vendor).as_posix() for p in vendor.rglob("*") if p.is_file()}
+    require(actual==set(records)|{"UPSTREAM.json"},"Unexpected segmentation vendor inventory")
+    for component,pin in JIEBA_ARCHIVES.items():
+        archive=fetch(cache,f"{component}-{pin['commit']}.tar.gz",pin["url"],pin["sha256"])
+        with tarfile.open(archive,"r:*") as source:
+            for rel,entry in records.items():
+                if entry["archive"]!=component: continue
+                p=vendor/rel
+                member=source.getmember(entry["member"])
+                require(member.isfile() and p.is_file() and not p.is_symlink(),
+                        "Non-regular segmentation source: "+rel)
+                from_upstream=source.extractfile(member).read()
+                require(hashlib.sha256(from_upstream).hexdigest()==entry["sha256"]
+                        and p.read_bytes()==from_upstream,
+                        "Vendor segmentation source differs from pinned upstream: "+rel)
+    jieba_runtime(stage,records)
+    for name,notice in JIEBA_LICENSES.items():
+        shutil.copy2(vendor/name,licenses/notice)
+    shutil.copy2(vendor/"UPSTREAM.json",licenses/"cppjieba-UPSTREAM.json")
+    # Exact used-source subset, not upstream benchmark/test corpora.
+    used_name=f"cppjieba-{JIEBA_ARCHIVES['cppjieba']['commit']}-used-source.zip"
+    used=source_stage/used_name
+    with zipfile.ZipFile(used,"x",compression=zipfile.ZIP_DEFLATED,compresslevel=9) as z:
+        for rel in sorted(set(records)|{"UPSTREAM.json"}):
+            member=zipfile.ZipInfo(rel,date_time=(1980,1,1,0,0,0))
+            member.compress_type=zipfile.ZIP_DEFLATED
+            z.writestr(member,(vendor/rel).read_bytes())
+    digest=sha(used)
+    source_records.append({"component":"CppJieba and limonp (verified used source subset)",
+        "archive":used_name,"sha256":digest,"url":JIEBA_ARCHIVES["cppjieba"]["url"],
+        "upstreamArchives":JIEBA_ARCHIVES,"verifiedFiles":len(records)})
+    return {"upstream":info,"usedSourceArchive":used_name,"usedSourceSha256":digest,
+            "licenseFiles":{rel:"licenses/"+notice for rel,notice in JIEBA_LICENSES.items()},
+            "limitation":JIEBA_LIMITATION}
+
+def verify_jieba(stage,manifest):
+    evidence=manifest["staticDependencies"].get("cppjieba")
+    require(isinstance(evidence,dict) and evidence.get("limitation")==JIEBA_LIMITATION,
+            "Missing offline segmentation provenance")
+    info=json.loads((stage/"licenses/cppjieba-UPSTREAM.json").read_text(encoding="utf-8"))
+    require(info==evidence["upstream"],"Segmentation provenance mismatch")
+    records=jieba_inventory(info)
+    jieba_runtime(stage,records)
+    require(evidence["licenseFiles"]=={rel:"licenses/"+notice for rel,notice in JIEBA_LICENSES.items()},
+            "Invalid segmentation license mapping")
+    for rel,notice in evidence["licenseFiles"].items():
+        require(sha(stage/notice)==records[rel]["sha256"],"Segmentation license mismatch")
+    require(any(r.get("archive")==evidence["usedSourceArchive"] and r.get("sha256")==evidence["usedSourceSha256"]
+                and r.get("upstreamArchives")==JIEBA_ARCHIVES and r.get("verifiedFiles")==len(records)
+                for r in manifest["qtSources"]),"Missing verified segmentation used-source archive")
+    return evidence,records
+
+def verify_jieba_source(stage,source,manifest):
+    evidence,records=verify_jieba(stage,manifest)
+    with zipfile.ZipFile(io.BytesIO(source.read(evidence["usedSourceArchive"]))) as used:
+        require(len(used.namelist())==len(records)+1
+                and set(used.namelist())==set(records)|{"UPSTREAM.json"},
+                "Invalid segmentation used-source archive inventory")
+        require(json.loads(used.read("UPSTREAM.json"))==evidence["upstream"],
+                "Used-source segmentation provenance mismatch")
+        for rel,entry in records.items():
+            require(hashlib.sha256(used.read(rel)).hexdigest()==entry["sha256"],
+                    "Segmentation used source mismatch: "+rel)
+        for rel,notice in evidence["licenseFiles"].items():
+            require(source.read(notice)==used.read(rel),"Segmentation source asset notice mismatch")
+        require(json.loads(source.read("licenses/cppjieba-UPSTREAM.json"))==evidence["upstream"],
+                "Missing source asset segmentation provenance")
+
+
 def dep_license(repo,build,licenses,cache,source_stage,source_records,local_audit):
     deps=build/"_deps"
     cfg={}
@@ -409,6 +548,7 @@ def dep_license(repo,build,licenses,cache,source_stage,source_records,local_audi
     source_records.append({"component":"llhttp","version":"9.5.0","commit":vendorinfo["commit"],
                            "archive":llname,"sha256":vendorinfo["archive_sha256"],"url":vendorinfo["archive_url"]})
     details["llhttp"]=vendorinfo
+    details["cppjieba"]=audit_jieba(repo,licenses.parent,licenses,cache,source_stage,source_records)
     source=repo/"src/ui/qrcodegen.cpp"
     header=source.read_text(encoding="utf-8").split("*/",1)[0]+"*/\n"
     require("Project Nayuki" in header and "MIT License" in header,"Missing qrcodegen MIT notice")
@@ -481,6 +621,11 @@ def build(a):
         if rel in pe:item["imports"]=pe[rel]
         if rel=="JustDid.exe":item["component"]="JustDid plus static dependencies (see staticDependencies)"
         elif rel in ("LICENSE","README.md","qt.conf") or rel.startswith("licenses/"):item["component"]="JustDid release/notice metadata"
+        elif rel.startswith("search-dictionary/"):
+            name=rel.removeprefix("search-dictionary/")
+            require(name in JIEBA_DICTIONARY and item["sha256"]==JIEBA_DICTIONARY[name],
+                    "Unverified bundled segmentation resource: "+rel)
+            item.update(component="CppJieba offline dictionary/model",sourceFile="dict/"+name,license="MIT")
         elif rel.startswith("qml/") and (repo/"src/ui"/rel).is_file() and sha(repo/"src/ui"/rel)==item["sha256"]:
             item["component"]="JustDid QML"
         elif f.name.lower() in CRT or f.name.lower()=="d3dcompiler_47.dll":
@@ -530,6 +675,7 @@ def build(a):
         sha1=hashlib.sha1((stage/rel).read_bytes()).hexdigest();sha1s.append(sha1)
         license_id="LGPL-3.0-only" if item.get("license")=="LGPL-3.0-only" else (
             "Apache-2.0" if item["component"]=="JustDid QML" else
+            "MIT" if item["component"]=="CppJieba offline dictionary/model" else
             "MIT AND BSL-1.0 AND NCSA" if rel=="opengl32sw.dll" else "NOASSERTION")
         spdxfiles.append({"fileName":"./"+rel,"SPDXID":sid,
                           "checksums":[{"algorithm":"SHA1","checksumValue":sha1},{"algorithm":"SHA256","checksumValue":item["sha256"]}],
@@ -560,6 +706,7 @@ def verify(a):
     data=json.loads((stage/"package-manifest.json").read_text(encoding="utf-8"))
     require(data.get("schema")==1,"Unknown package manifest schema")
     verify_mesa(stage,data)
+    verify_jieba(stage,data)
     require(a.local_audit or (data.get("releaseReady") and data.get("localAuditOnly") is False and not data["applicationSource"]["localUncommittedChanges"]),"Package not approved by release gate (local audit or dirty source)")
     actual={p.relative_to(stage).as_posix():p for p in stage.rglob("*") if p.is_file() and p.relative_to(stage).as_posix()!="package-manifest.json"}
     require(set(actual)==set(data["files"]),"Package inventory mismatch")
@@ -574,6 +721,9 @@ def verify(a):
             inner=json.loads(z.read("source-manifest.json"))
             require(inner["sources"]==data["qtSources"] and inner["releaseBlockers"]==data["releaseBlockers"] and inner["mesaEvidence"]==data["mesaEvidence"],
                     "Corresponding-source manifest mismatch")
+            require(inner["staticDependencies"]==data["staticDependencies"],
+                    "Corresponding-source static dependency evidence mismatch")
+            verify_jieba_source(stage,z,data)
             pinned={name:digest for name,_,digest in SOURCES}
             pinned.update({name:digest for _,name,digest in MODULES.values()})
             for name,digest in pinned.items():

@@ -21,6 +21,15 @@ or the original license files and Qt module SBOMs included in licenses/.
 * yaml-cpp: MIT; minizip-ng: Zlib; zlib: Zlib; qrcodegen (Project Nayuki):
   MIT; llhttp 9.5.0: MIT. See copied license files and static-dependency
   provenance in package-manifest.json.
+* CppJieba v5.6.7 and its exact limonp gitlink v1.0.2: MIT. Offline search
+  uses only reviewed C++ headers, the main UTF-8 dictionary and HMM model.
+  Both original licenses, upstream URLs, precise commit IDs and raw file/
+  archive SHA-256 values are provided. The release gate verifies the
+  vendored bytes against the pinned upstream archives, and the corresponding
+  source asset includes the exact used subset (no unrelated test texts).
+  The dictionary/model are shipped in the MIT-licensed upstream distribution;
+  earlier independent training-data provenance has not been established.
+  See licenses/cppjieba-UPSTREAM.json and package-manifest.json.
 * MSVC Runtime and D3DCompiler are Microsoft proprietary redistributables,
   not open-source Qt libraries. They are copied unchanged from the licensed
   Visual Studio x64 release CRT redist and Windows SDK x64 D3D Redist.
