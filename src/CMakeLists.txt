@@ -19,7 +19,6 @@ target_link_libraries(JustDid PRIVATE
     Qt6::Quick
     Qt6::Network
     Qt6::Sql
-    Qt6::HttpServer
     yaml-cpp::yaml-cpp
 )
 

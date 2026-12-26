@@ -1,0 +1,8 @@
+# Preserve upstream llhttp bytes so the recorded Git blob and SHA-256 checks remain reproducible.
+third_party/llhttp/** -text
+# These two exact upstream blobs contain intentional preserved trailing spaces.
+# Ignore only that style issue for them; all project-owned files remain checked.
+third_party/llhttp/README.md whitespace=-blank-at-eol
+third_party/llhttp/src/llhttp.c whitespace=-blank-at-eol
+# Our provenance metadata is ordinary canonical LF text, not an upstream blob.
+third_party/llhttp/UPSTREAM.json text eol=lf

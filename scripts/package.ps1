@@ -5,10 +5,14 @@ param(
     [switch]$RunTests,
     [string]$BuildDir = (Join-Path $PSScriptRoot '..\build\portable'),
     [string]$DistDir = (Join-Path $PSScriptRoot '..\dist'),
-    [string]$QtRoot
+    [string]$QtRoot,
+    [string]$SourceCache = (Join-Path $PSScriptRoot '..\build\i15-license-cache'),
+    [switch]$LocalAuditOnly,
+    [switch]$UseExistingBuild
 )
 
 $ErrorActionPreference = 'Stop'
+if ($UseExistingBuild -and -not $LocalAuditOnly) { throw 'Existing-build packaging is only allowed for explicitly local audit packages.' }
 $repo = Split-Path -Parent $PSScriptRoot
 $BuildDir = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($BuildDir)
 $DistDir = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($DistDir)
@@ -26,7 +30,16 @@ if ($Version -notmatch '\A[A-Za-z0-9][A-Za-z0-9.+_-]{0,79}\z' -or $Version.Conta
     throw 'Invalid package version. Use a file name component such as 1.1.1.'
 }
 $packageName = "JustDid_v$Version"
-$zip = Join-Path $DistDir ($packageName + '_portable.zip')
+$suffix = if ($LocalAuditOnly) { '_UNVERIFIED_LOCAL_TEST' } else { '' }
+$zip = Join-Path $DistDir ($packageName + $suffix + '_portable.zip')
+$sourceName = $packageName + $suffix + '_corresponding-source.zip'
+$sourceZip = Join-Path $DistDir $sourceName
+if ((Test-Path -LiteralPath $zip) -or (Test-Path -LiteralPath $sourceZip)) {
+    throw 'Output exists; use a new DistDir or explicit local package Version. Existing release assets were not overwritten.'
+}
+$SourceCache = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($SourceCache)
+[void][IO.Directory]::CreateDirectory($SourceCache)
+$python = (Get-Command python.exe -CommandType Application -ErrorAction Stop | Select-Object -First 1).Source
 
 function Assert-File([string]$Path) {
     if (-not (Test-Path -LiteralPath $Path -PathType Leaf) -or (Get-Item -LiteralPath $Path).Length -eq 0) {
@@ -71,6 +84,8 @@ Assert-File $deploy
 $qtBin = Split-Path -Parent (Resolve-Path -LiteralPath $deploy).Path
 $QtRoot = Split-Path -Parent $qtBin
 Assert-File (Join-Path $QtRoot 'lib\cmake\Qt6\Qt6Config.cmake')
+$qtVersion = & (Join-Path $qtBin 'qtpaths.exe') --qt-version
+if ($LASTEXITCODE -ne 0 -or $qtVersion.Trim() -ne '6.8.3') { throw 'Release source pin requires Qt 6.8.3.' }
 
 # Use only Microsoft's x64 release Redist directory, never System32 or DebugCRT.
 $redist = Get-ChildItem -LiteralPath (Join-Path $vs 'VC\Redist\MSVC') -Directory |
@@ -80,6 +95,16 @@ $redist = Get-ChildItem -LiteralPath (Join-Path $vs 'VC\Redist\MSVC') -Directory
     Where-Object { Test-Path -LiteralPath (Join-Path $_ 'msvcp140.dll') } |
     Select-Object -First 1
 if (-not $redist) { throw 'Missing VC143 x64 release redistributable files.' }
+$d3d = Join-Path (Get-Item Env:'ProgramFiles(x86)').Value 'Windows Kits\10\Redist\D3D\x64\d3dcompiler_47.dll'
+Assert-File $d3d
+function Assert-MicrosoftRedist([string]$Path) {
+    $signature = Get-AuthenticodeSignature -LiteralPath $Path
+    if ($signature.Status -ne 'Valid' -or !$signature.SignerCertificate -or
+        $signature.SignerCertificate.Subject -notmatch 'O=Microsoft Corporation') {
+        throw "Cannot verify Microsoft-signed Redist binary: $Path"
+    }
+}
+Assert-MicrosoftRedist $d3d
 
 $oldPath = $env:PATH
 $oldPolicy = $env:CMAKE_POLICY_VERSION_MINIMUM
@@ -90,6 +115,13 @@ try {
     if (-not $oldPolicy) { $env:CMAKE_POLICY_VERSION_MINIMUM = '3.5' }
     $prefix = $QtRoot.Replace('\', '/')
     Write-Host "Configure: $BuildDir (Qt: $prefix)"
+    if ($UseExistingBuild) {
+        $cachePath = Join-Path $BuildDir 'CMakeCache.txt'
+        Assert-File $cachePath
+        $configuredHome = Get-Content -LiteralPath $cachePath -Encoding UTF8 | Where-Object { $_ -like 'CMAKE_HOME_DIRECTORY:INTERNAL=*' }
+        if ($configuredHome -ne ('CMAKE_HOME_DIRECTORY:INTERNAL=' + $repo.Replace('\', '/'))) { throw 'Existing build does not belong to this repository.' }
+        Write-Host 'Local audit: using existing Release executable; no build was run.'
+    } else {
     # minizip-ng otherwise follows zlib/master or finds a machine-specific DLL.
     # Pin the upstream v1.4 commit for portable builds.
     $options = @(
@@ -141,9 +173,11 @@ try {
         if ($LASTEXITCODE -ne 0) { throw "CTest failed ($LASTEXITCODE)." }
     }
 
+    }
     # Start empty. Import only the executable from the build, never a directory
     # that may contain a user's reports, database, config or old deployed DLLs.
     $exe = Join-Path $BuildDir 'src\Release\JustDid.exe'
+    if ($UseExistingBuild -and -not (Test-Path -LiteralPath $exe -PathType Leaf)) { $exe = Join-Path $BuildDir 'Release\JustDid.exe' }
     Assert-File $exe
     $parent = [IO.Directory]::CreateDirectory($DistDir).FullName
     $workName = '.portable-' + [guid]::NewGuid().ToString('N')
@@ -152,14 +186,7 @@ try {
     Copy-Item -LiteralPath $exe -Destination $stage
     Copy-Item -LiteralPath (Join-Path $repo 'LICENSE'), (Join-Path $repo 'README.md') -Destination $stage
     $licenses = [IO.Directory]::CreateDirectory((Join-Path $stage 'licenses')).FullName
-    $deps = Join-Path $BuildDir '_deps'
-    Copy-Item -LiteralPath (Join-Path $deps 'yaml-cpp-src\LICENSE') -Destination (Join-Path $licenses 'yaml-cpp.txt')
-    Copy-Item -LiteralPath (Join-Path $deps 'minizip-ng-src\LICENSE') -Destination (Join-Path $licenses 'minizip-ng.txt')
-    Copy-Item -LiteralPath (Join-Path $deps 'minizip-ng-src\third-party\zlib\LICENSE') -Destination (Join-Path $licenses 'zlib.txt')
-    $qtLicense = Join-Path $QtRoot '..\..\Licenses\LICENSE'
-    if (Test-Path -LiteralPath $qtLicense -PathType Leaf) {
-        Copy-Item -LiteralPath $qtLicense -Destination (Join-Path $licenses 'Qt.txt')
-    }
+    Copy-Item -LiteralPath (Join-Path $repo 'scripts\release_audit.py') -Destination (Join-Path $licenses 'verify-package.py')
 
     $qml = Join-Path $stage 'qml'
     $qmlFiles = Get-ChildItem -LiteralPath $qmlSource -Filter '*.qml' -File -Recurse
@@ -169,36 +196,67 @@ try {
         Copy-Item -LiteralPath $file.FullName -Destination $to
     }
     $deployArgs = @(
-        '--release', '--no-translations', '--no-compiler-runtime', '--skip-plugin-types', 'qmltooling',
+        '--release', '--no-patchqt', '--no-translations', '--no-compiler-runtime', '--no-system-d3d-compiler', '--no-system-dxc-compiler', '--skip-plugin-types', 'qmltooling',
         '--include-plugins', 'qwindows,qsqlite,qschannelbackend', '--exclude-plugins', 'qsqlmimer,qsqlodbc,qsqlpsql',
         '--qmldir', $qmlSource, '--qml-deploy-dir', $qml,
         '--qtpaths', (Join-Path $qtBin 'qtpaths.exe'), (Join-Path $stage 'JustDid.exe')
     )
     & $deploy @deployArgs
     if ($LASTEXITCODE -ne 0) { throw "windeployqt failed ($LASTEXITCODE)." }
-    Get-ChildItem -LiteralPath $redist -Filter '*.dll' -File | Copy-Item -Destination $stage
+    # Never patch the vendor Qt DLLs; qt.conf supplies portable paths instead.
+    @('[Paths]', 'Prefix=.', 'Plugins=.', 'QmlImports=qml') |
+        Set-Content -LiteralPath (Join-Path $stage 'qt.conf') -Encoding ascii
+    $microsoft = @()
+    foreach ($file in Get-ChildItem -LiteralPath $redist -Filter '*.dll' -File) {
+        Assert-MicrosoftRedist $file.FullName
+        Copy-Item -LiteralPath $file.FullName -Destination $stage
+        $microsoft += @{ name = $file.Name; version = $file.VersionInfo.FileVersion;
+            sha256 = (Get-FileHash -LiteralPath $file.FullName -Algorithm SHA256).Hash.ToLowerInvariant();
+            source = 'VC/Redist/MSVC/' + (Split-Path -Leaf (Split-Path -Parent (Split-Path -Parent $redist))) + '/x64/Microsoft.VC143.CRT';
+            publisher = (Get-AuthenticodeSignature -LiteralPath $file.FullName).SignerCertificate.Subject }
+    }
+    Copy-Item -LiteralPath $d3d -Destination (Join-Path $stage 'd3dcompiler_47.dll') -Force
+    $d3dItem = Get-Item -LiteralPath $d3d
+    $microsoft += @{ name = $d3dItem.Name; version = $d3dItem.VersionInfo.FileVersion;
+        sha256 = (Get-FileHash -LiteralPath $d3d -Algorithm SHA256).Hash.ToLowerInvariant();
+        source = 'Windows Kits/10/Redist/D3D/x64'; publisher = (Get-AuthenticodeSignature -LiteralPath $d3d).SignerCertificate.Subject }
+    @{ files = $microsoft; terms = 'https://visualstudio.microsoft.com/license-terms/';
+       crt = 'https://learn.microsoft.com/en-us/visualstudio/releases/2022/redistribution';
+       d3d = 'https://learn.microsoft.com/en-us/windows/win32/directx-sdk--august-2009-' } |
+        ConvertTo-Json -Depth 5 | Set-Content -LiteralPath (Join-Path $licenses 'microsoft-redist.json') -Encoding utf8
 
     $required = @(
-        'JustDid.exe', 'Qt6Core.dll', 'Qt6Quick.dll', 'Qt6Qml.dll', 'Qt6Network.dll', 'Qt6HttpServer.dll',
-        'Qt6Gui.dll', 'Qt6Sql.dll', 'Qt6WebSockets.dll', 'platforms\qwindows.dll', 'sqldrivers\qsqlite.dll', 'tls\qschannelbackend.dll',
+        'JustDid.exe', 'Qt6Core.dll', 'Qt6Quick.dll', 'Qt6Qml.dll', 'Qt6Network.dll',
+        'Qt6Gui.dll', 'Qt6Sql.dll', 'd3dcompiler_47.dll', 'platforms\qwindows.dll', 'sqldrivers\qsqlite.dll', 'tls\qschannelbackend.dll',
         'qml\main.qml', 'qml\MainWindow.qml', 'qml\FloatingWindow.qml', 'qml\QtQuick\qmldir',
         'qml\QtQuick\qtquick2plugin.dll', 'qml\QtQuick\Controls\qtquickcontrols2plugin.dll',
         'qml\QtQuick\Layouts\qquicklayoutsplugin.dll', 'msvcp140.dll', 'vcruntime140.dll', 'vcruntime140_1.dll'
     )
     foreach ($file in $required) { Assert-File (Join-Path $stage $file) }
 
+    $tmpSourceZip = Join-Path $work $sourceName
+    $audit = @((Join-Path $repo 'scripts\release_audit.py'), 'build',
+        '--repo', $repo, '--stage', $stage, '--qt', $QtRoot, '--cache', $SourceCache,
+        '--build', $BuildDir, '--redist', $redist, '--d3d', $d3d, '--source-zip', $tmpSourceZip, '--cmake', $cmake)
+    if ($LocalAuditOnly) { $audit += '--local-audit' }
+    & $python @audit
+    if ($LASTEXITCODE -ne 0) { throw 'Packaging license/provenance audit failed. No release archive was published.' }
+    $verify = @((Join-Path $repo 'scripts\release_audit.py'), 'verify', '--stage', $stage, '--source-zip', $tmpSourceZip)
+    if ($LocalAuditOnly) { $verify += '--local-audit' }
+    & $python @verify
+    if ($LASTEXITCODE -ne 0) { throw 'Package manifest verification failed.' }
+    Assert-File $tmpSourceZip
+
     # Publish only a completed archive. Keep existing extracted copies intact.
     Add-Type -AssemblyName System.IO.Compression.FileSystem
     $tmpZip = Join-Path $work 'package.zip'
     [IO.Compression.ZipFile]::CreateFromDirectory($stage, $tmpZip, [IO.Compression.CompressionLevel]::Optimal, $true)
     Assert-File $tmpZip
-    if (Test-Path -LiteralPath $zip) {
-        # PowerShell coerces $null into an empty path; pass an actual null.
-        [IO.File]::Replace($tmpZip, $zip, [NullString]::Value)
-    } else {
-        [IO.File]::Move($tmpZip, $zip)
-    }
+    # Publish source first, then binary; no overwrite of existing assets.
+    [IO.File]::Move($tmpSourceZip, $sourceZip)
+    [IO.File]::Move($tmpZip, $zip)
     Write-Host "Done: $zip"
+    Write-Host "Corresponding source and notice asset: $sourceZip"
 } finally {
     $env:PATH = $oldPath
     $env:CMAKE_POLICY_VERSION_MINIMUM = $oldPolicy
