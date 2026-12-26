@@ -66,3 +66,8 @@ set_tests_properties(justdid_http_transport_tests PROPERTIES TIMEOUT 90)
 add_executable(JustDidHttpFixture EXCLUDE_FROM_ALL http_fixture_main.cpp)
 target_link_libraries(JustDidHttpFixture PRIVATE justdid_service Qt6::Core)
 target_include_directories(JustDidHttpFixture PRIVATE ${CMAKE_SOURCE_DIR}/src)
+
+add_executable(justdid_root_history_adoption_tests test_root_history_adoption.cpp)
+target_link_libraries(justdid_root_history_adoption_tests PRIVATE justdid_core Qt6::Core)
+target_include_directories(justdid_root_history_adoption_tests PRIVATE ${CMAKE_SOURCE_DIR}/src)
+add_test(NAME justdid_root_history_adoption_tests COMMAND justdid_root_history_adoption_tests)

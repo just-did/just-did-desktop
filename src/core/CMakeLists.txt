@@ -6,6 +6,8 @@ add_library(justdid_core STATIC
     FileManager.cpp
     DataManager.cpp
     MigrationStore.cpp
+    RootManagementLock.cpp
+    RootHistoryAdoption.cpp
     ReplacementTransaction.cpp
     TransferData.cpp
 )

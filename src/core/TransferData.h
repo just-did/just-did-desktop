@@ -35,7 +35,8 @@ bool stageRootCopy(const QString &source, const QString &configuredRoot,
 
 
 // The caller must hold the business-write gate for activeRoot.
-// Outputs must be fresh, disjoint directories. Failure may leave staging files.
+// Outputs must be fresh, disjoint directories or fixed app-owned task/stage paths under .justdid.
+// Failure may leave staging files.
 bool createSnapshot(const QString &activeRoot, const QString &freshSnapshotRoot,
                     QString *error = nullptr);
 bool buildCandidate(const QString &activeRoot, const QString &verifiedSnapshotRoot,

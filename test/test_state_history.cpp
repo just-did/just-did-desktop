@@ -3,6 +3,7 @@
 #include "core/FileManager.h"
 #include "core/TransferData.h"
 #include "core/MigrationStore.h"
+#include "core/RootManagementLock.h"
 #include "common/Constants.h"
 #include "ui/StartupErrorInfo.h"
 #include <QCoreApplication>
@@ -12,6 +13,11 @@
 #include <QJsonDocument>
 #include <QLockFile>
 #include <QTemporaryDir>
+#include <QProcess>
+#include <QThread>
+#ifdef Q_OS_WIN
+#  include <qt_windows.h>
+#endif
 #include <QUuid>
 #include <cstdio>
 
@@ -42,6 +48,14 @@ QString siblingLock(const QString &state) {
 
 int main(int argc,char **argv) {
     QCoreApplication app(argc,argv);
+    if (app.arguments().size() == 3 && app.arguments().at(1) == "--hold-root-lock") {
+        RootManagementLock lock;
+        QString error;
+        if (!lock.acquire(app.arguments().at(2), &error)) return 2;
+        std::puts("READY"); std::fflush(stdout);
+        QThread::msleep(60000);
+        return 0;
+    }
 
     // Every known startup diagnostic carries an allowlisted technical code,
     // useful user-facing guidance, and no fallback to raw paths or errors.
@@ -141,13 +155,17 @@ int main(int argc,char **argv) {
         MigrationStore store;
         CHECK(store.open(root,&error));
         state=store.stateDir();
-        const auto sibling=siblingLock(state), legacy=QDir(state).filePath("root.lock");
-        CHECK(QFileInfo::exists(sibling)&&QFileInfo::exists(legacy));
+        const auto legacyState=RootManagementLock::legacyStatePath(store.baseRoot());
+        const auto sibling=siblingLock(legacyState), legacy=QDir(legacyState).filePath("root.lock");
+        const auto lock=QDir(store.baseRoot()).filePath(".justdid.lock");
+        CHECK(state==QDir(store.baseRoot()).filePath(".justdid"));
+        CHECK(QFileInfo::exists(lock));
+        CHECK(!QFileInfo::exists(legacyState)&&!QFileInfo::exists(sibling)&&!QFileInfo::exists(legacy));
         MigrationStore contender;
-        CHECK(!contender.open(root,&error));
+        CHECK(!contender.open(root,&error)&&error=="MIGRATION_ROOT_IN_USE");
 #ifdef Q_OS_WIN
-        CHECK(!QFile::remove(sibling)&&!QFile::remove(legacy));
-        CHECK(QFileInfo::exists(sibling)&&QFileInfo::exists(legacy));
+        CHECK(!QFile::remove(lock));
+        CHECK(QFileInfo::exists(lock));
 #endif
         TransferData::Preview preview;
         CHECK(TransferData::analyzeImport(root,snapshot,&preview,&error));
@@ -162,9 +180,24 @@ int main(int argc,char **argv) {
         store.finishCleanup();
         CHECK(store.lastImportReceipt(&error).value("exportId")==exportId&&error.isEmpty());
     }
-    const auto sibling=siblingLock(state), legacy=QDir(state).filePath("root.lock");
-    CHECK(!QFileInfo::exists(sibling)&&!QFileInfo::exists(legacy));
+    const auto legacyState=RootManagementLock::legacyStatePath(root);
+    const auto sibling=siblingLock(legacyState), legacy=QDir(legacyState).filePath("root.lock");
+    const auto fixedLock=QDir(root).filePath(".justdid.lock");
+    CHECK(!QFileInfo::exists(fixedLock)&&!QFileInfo::exists(sibling)&&!QFileInfo::exists(legacy));
     CHECK(FileManager(root).readDailyFile(2026,12,1).size()==1);
+    const auto relocated=tmp.filePath("root-relocated");
+    CHECK(QDir().rename(root,relocated));
+    root=relocated;
+    {
+        MigrationStore store;
+        CHECK(store.open(root,&error));
+        state=store.stateDir();
+        CHECK(state==QDir(root).filePath(".justdid"));
+        CHECK(store.lastImportReceipt(&error).value("exportId")==exportId&&error.isEmpty());
+        CHECK(store.receipt(exportId,&error).value("manifestHash")==manifest&&error.isEmpty());
+        CHECK(FileManager(root).readDailyFile(2026,12,1).size()==1);
+    }
+    const auto movedLegacyState=RootManagementLock::legacyStatePath(root);
     const auto receipt=QDir(state).filePath("receipts/"+exportId+".json");
     const auto layout=QDir(state).filePath("layout-state.json");
     // A deleted historical receipt must not manufacture success or block startup.
@@ -207,13 +240,21 @@ int main(int argc,char **argv) {
         CHECK(!store.open(root,&error)&&!error.isEmpty());
         CHECK(QFileInfo::exists(orphan));
     }
-    // Legacy application lock alone blocks the new store.
+    // Each old lock alone must block a modern store, even before metadata
+    // inspection. Keep this separate from the deliberately blocked orphan.
     {
-        QLockFile old(legacy); old.setStaleLockTime(0);
-        CHECK(old.tryLock(0));
-        MigrationStore store;
-        CHECK(!store.open(root,&error)&&error=="MIGRATION_ROOT_IN_USE");
-        old.unlock();
+        const auto lockRoot=tmp.filePath("legacy-lock-check");
+        CHECK(makeRoot(lockRoot,false));
+        const auto oldState=RootManagementLock::legacyStatePath(lockRoot);
+        CHECK(QDir().mkpath(oldState));
+        for (const auto &oldPath : {siblingLock(oldState),QDir(oldState).filePath("root.lock")}) {
+            QLockFile old(oldPath); old.setStaleLockTime(0);
+            CHECK(old.tryLock(0));
+            MigrationStore store;
+            CHECK(!store.open(lockRoot,&error)&&error=="MIGRATION_ROOT_IN_USE");
+            CHECK(QFileInfo::exists(oldPath));
+            old.unlock();
+        }
     }
     // Explicitly delete only the synthetic history directory while stopped.
     const auto canonical=QFileInfo(state).canonicalFilePath();
@@ -227,7 +268,7 @@ int main(int argc,char **argv) {
         state=store.stateDir();
     }
     // Unfinished old migration must never be recovered by guesswork.
-    auto pendingTask=QDir(state).filePath("task.json");
+    auto pendingTask=QDir(movedLegacyState).filePath("task.json");
     CHECK(put(pendingTask,QJsonDocument(QJsonObject{{"taskId",id()},{"role","import"},
          {"state","PREVIEW_READY"}}).toJson(QJsonDocument::Compact)));
     {
@@ -238,7 +279,7 @@ int main(int argc,char **argv) {
     CHECK(QFile::remove(pendingTask));
     // Confirmed-state metadata with contradictory legacy pointer must block.
     CHECK(put(QDir(state).filePath("layout-state.json"),"{\"schema\":2,\"layout\":\"configured\"}"));
-    CHECK(put(QDir(state).filePath("active-root.json"),QJsonDocument(QJsonObject{
+    CHECK(put(QDir(movedLegacyState).filePath("active-root.json"),QJsonDocument(QJsonObject{
           {"schema",1},{"importId",id()},{"exportId",id()}}).toJson(QJsonDocument::Compact)));
     {
         MigrationStore store;
@@ -445,5 +486,48 @@ int main(int argc,char **argv) {
         }
         CHECK(TransferData::validateStartupRoot(pendingRoot,&exists,&error) && exists);
     }
+    // The actual new lock also survives contention in a separate process.
+    // Force only our synthetic child to exit and verify stale-lock recovery.
+    {
+        const auto lockRoot=tmp.filePath("crash-lock-root");
+        CHECK(QDir().mkpath(lockRoot));
+        const auto fixed=QDir(lockRoot).filePath(".justdid.lock");
+        QProcess child;
+        child.start(app.applicationFilePath(), {"--hold-root-lock", lockRoot});
+        CHECK(child.waitForStarted(10000) && child.waitForReadyRead(10000));
+        CHECK(child.readAllStandardOutput().contains("READY"));
+        CHECK(QFileInfo::exists(fixed));
+#ifdef Q_OS_WIN
+        CHECK(!QFile::remove(fixed));
+#endif
+        {
+            MigrationStore contender;
+            CHECK(!contender.open(lockRoot,&error)&&error=="MIGRATION_ROOT_IN_USE");
+        }
+        child.kill();
+        CHECK(child.waitForFinished(10000));
+        {
+            MigrationStore recovered;
+            CHECK(recovered.open(lockRoot,&error));
+        }
+        CHECK(!QFileInfo::exists(fixed));
+    }
+#ifdef Q_OS_WIN
+    // A managed file must not be an alias for some unrelated hard link.
+    {
+        const auto hardRoot=tmp.filePath("hardlink-root");
+        const auto external=tmp.filePath("outside-metadata.json");
+        const auto metadata=QDir(hardRoot).filePath(".justdid/layout-state.json");
+        CHECK(put(external, "{}"));
+        CHECK(QDir().mkpath(QFileInfo(metadata).absolutePath()));
+        const auto source=QDir::toNativeSeparators(external), target=QDir::toNativeSeparators(metadata);
+        CHECK(CreateHardLinkW(reinterpret_cast<LPCWSTR>(target.utf16()),
+                              reinterpret_cast<LPCWSTR>(source.utf16()), nullptr));
+        CHECK(RootManagementLock::probe(metadata)==RootManagementLock::Entry::Unsafe);
+        MigrationStore blocked;
+        CHECK(!blocked.open(hardRoot,&error));
+        CHECK(QFileInfo::exists(external)&&QFileInfo::exists(metadata));
+    }
+#endif
     return 0;
 }

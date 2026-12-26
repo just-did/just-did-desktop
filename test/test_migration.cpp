@@ -3,6 +3,7 @@
 #include "core/FileManager.h"
 #include "core/MigrationData.h"
 #include "core/MigrationStore.h"
+#include "core/RootManagementLock.h"
 #include "core/MigrationWriteGate.h"
 #include "service/MigrationPackage.h"
 #include "service/MigrationSession.h"
@@ -162,6 +163,11 @@ static int testNetworkLifecycle(const QString &root)
     CHECK(QDir().mkpath(a) && QDir().mkpath(b));
     MigrationStore stores[2];
     CHECK(stores[0].open(a) && stores[1].open(b));
+    for (const auto &store : stores) {
+        CHECK(store.stateDir()==QDir(store.baseRoot()).filePath(".justdid"));
+        CHECK(QFileInfo::exists(QDir(store.baseRoot()).filePath(".justdid.lock")));
+        CHECK(!QFileInfo::exists(RootManagementLock::legacyStatePath(store.baseRoot())));
+    }
     DatabaseManager dbA, dbB;
     CHECK(dbA.open(QDir(a).filePath("just_do.db")) && dbB.open(QDir(b).filePath("just_do.db")));
     FileManager filesA(a), filesB(b);
@@ -268,6 +274,8 @@ static int testNetworkLifecycle(const QString &root)
     const auto qrTask = stores[1].task().value("taskId").toString();
     const auto qrCandidate = stores[1].candidateRoot(qrTask);
     const auto qrTemporary = stores[1].taskDir(qrTask);
+    CHECK(qrCandidate.startsWith(QDir(stores[1].stateDir()).filePath("replacement/") ));
+    CHECK(qrTemporary.startsWith(QDir(stores[1].stateDir()).filePath("tasks/")));
     CHECK(!QFileInfo::exists(qrCandidate));
     const auto qrArchive = QDir(qrTemporary).filePath(stores[1].task().value("archive").toString());
     CHECK(QFileInfo(qrArchive).isFile());
@@ -306,7 +314,8 @@ static int testNetworkLifecycle(const QString &root)
 static int testReceiptHistoryRemoval() {
     QTemporaryDir fixture;
     CHECK(fixture.isValid());
-    const auto a=fixture.filePath("source"), b=fixture.filePath("target");
+    const auto a=fixture.filePath("source");
+    auto b=fixture.filePath("target");
     CHECK(QDir().mkpath(a) && QDir().mkpath(b));
     const QVariantMap primary{{"interfaceName","wifi"},{"address","127.0.0.1"},{"label","Wi-Fi"}};
     auto networks=[&]{ return QVariantList{primary}; };
@@ -391,7 +400,11 @@ static int testReceiptHistoryRemoval() {
         return 0;
     };
     CHECK(import("FIRST",0,201,2,false)==0);
-    CHECK(import("CONTROL",2,200,2,true)==0);
+    const auto relocated=fixture.filePath("target-relocated");
+    CHECK(QDir().rename(b,relocated));
+    b=relocated;
+    CHECK(import("CONTROL_AFTER_ROOT_RENAME",2,200,2,true)==0);
+    CHECK(targetDir==QDir(b).filePath(".justdid"));
     CHECK(QFile::remove(QDir(targetDir).filePath("receipts/"+manifest.exportId+".json")));
     CHECK(import("RECEIPT_REMOVED",2,201,3,false)==0);
     CHECK(QFileInfo(targetDir).canonicalFilePath().startsWith(
@@ -493,6 +506,10 @@ int main(int argc, char **argv)
         occupying.close();
         CHECK(exporter.suggestedExportFile(QUrl::fromLocalFile(fixture.path())) != proposed);
         const auto backup = fixture.filePath("justdid-backup.zip");
+        // Managed backups may never be written into root-local management state.
+        const auto unsafeOutput = QDir(sourceStore.stateDir()).filePath("must-not-export.zip");
+        exporter.exportTo(QUrl::fromLocalFile(unsafeOutput));
+        CHECK(exporter.phase()=="error" && !exporter.locked() && !QFileInfo::exists(unsafeOutput));
         exporter.exportTo(QUrl::fromLocalFile(backup));
         CHECK(exporter.locked());
         CHECK(sourceData.addRecord(date.year(), date.month(), date.day(), "08:11", "blocked") == ErrorCode::MigrationInProgress);
@@ -503,6 +520,8 @@ int main(int argc, char **argv)
         CHECK(QDir().mkpath(target));
         MigrationStore store;
         CHECK(store.open(target, &error));
+        CHECK(store.stateDir()==QDir(store.baseRoot()).filePath(".justdid"));
+        CHECK(!QFileInfo::exists(RootManagementLock::legacyStatePath(store.baseRoot())));
         DatabaseManager db;
         CHECK(db.open(QDir(target).filePath("just_do.db")));
         FileManager files(target);
@@ -529,6 +548,8 @@ int main(int argc, char **argv)
         const auto importedId = store.task().value("taskId").toString();
         const auto importedCandidate = store.candidateRoot(importedId);
         const auto importedTemporary = store.taskDir(importedId);
+        CHECK(importedCandidate.startsWith(QDir(store.stateDir()).filePath("replacement/")));
+        CHECK(importedTemporary.startsWith(QDir(store.stateDir()).filePath("tasks/")));
         CHECK(!QFileInfo::exists(importedCandidate));
         CHECK(QFileInfo::exists(QDir(importedTemporary).filePath("input.zip")));
         CHECK(data.getDailyRecords(date.year(), date.month(), date.day()).size() == 1);
@@ -544,11 +565,25 @@ int main(int argc, char **argv)
         CHECK(data.getDailyRecords(date.year(), date.month(), date.day()).size() == 2);
     }
     {
-        const auto target = fixture.filePath("local-target");
+        const auto oldTarget = fixture.filePath("local-target");
+        const auto target = fixture.filePath("local-target-relocated");
+        CHECK(QDir().rename(oldTarget, target)); // whole root, closed application
         MigrationStore store;
         CHECK(store.open(target, &error));
         CHECK(store.activeRoot() == target && !store.isLocked());
-        CHECK(FileManager(store.activeRoot()).readDailyFile(date.year(), date.month(), date.day()).size() == 2);
+        CHECK(store.stateDir()==QDir(target).filePath(".justdid"));
+        CHECK(!QFileInfo::exists(RootManagementLock::legacyStatePath(target)));
+        DatabaseManager reopenedDb;
+        CHECK(reopenedDb.openExisting(QDir(target).filePath("just_do.db")));
+        FileManager relocatedFiles(target);
+        DataManager relocatedData(&relocatedFiles,&reopenedDb);
+        CHECK(relocatedData.getDailyRecords(date.year(),date.month(),date.day()).size()==2);
+        LocalBackup reopenedImporter(store,relocatedData,reopenedDb);
+        const auto backup=fixture.filePath("justdid-backup.zip");
+        reopenedImporter.previewImport(QUrl::fromLocalFile(backup));
+        CHECK(waitLocal(reopenedImporter) && reopenedImporter.phase()=="error" && !reopenedImporter.locked());
+        CHECK(relocatedData.getDailyRecords(date.year(),date.month(),date.day()).size()==2);
+        CHECK(QFileInfo::exists(backup));
     }
 
     {

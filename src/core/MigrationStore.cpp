@@ -2,6 +2,7 @@
 #include "MigrationData.h"
 #include "DatabaseManager.h"
 #include "ReplacementTransaction.h"
+#include "RootHistoryAdoption.h"
 #include <QDateTime>
 #include <QUuid>
 
@@ -89,29 +90,33 @@ QByteArray candidateDigest(const QString &root)
     return combined.result().toHex();
 }
 
+using Entry = RootManagementLock::Entry;
+
 bool present(const QString &path)
 {
-    return QFileInfo::exists(path) || isLink(path);
+    // Unreadable/unsafe evidence is never mistaken for a missing file.
+    return RootManagementLock::probe(path) != Entry::Missing;
 }
 
 bool safeDirectory(const QString &path, bool create, QString *error)
 {
-    if (isLink(path)) return fail(error, "MIGRATION_PATH_LINK");
-    if (!QFileInfo::exists(path)) {
-        if (!create || !QDir().mkpath(path))
-            return fail(error, "MIGRATION_DIRECTORY_UNAVAILABLE");
+    auto entry = RootManagementLock::probe(path);
+    if (entry == Entry::Unsafe) return fail(error, "MIGRATION_PATH_LINK");
+    if (entry == Entry::Missing && create) {
+        if (!QDir().mkpath(path)) return fail(error, "MIGRATION_DIRECTORY_UNAVAILABLE");
+        entry = RootManagementLock::probe(path);
     }
-    if (isLink(path) || !QFileInfo(path).isDir())
-        return fail(error, "MIGRATION_DIRECTORY_UNAVAILABLE");
-    return true;
+    if (entry == Entry::Unsafe) return fail(error, "MIGRATION_PATH_LINK");
+    return entry == Entry::Directory || fail(error, "MIGRATION_DIRECTORY_UNAVAILABLE");
 }
 
 bool readObject(const QString &path, QJsonObject &result, QString *error)
 {
     result = {};
-    if (!present(path)) return true;
-    if (isLink(path) || !QFileInfo(path).isFile())
-        return fail(error, "MIGRATION_METADATA_UNSAFE");
+    const auto entry = RootManagementLock::probe(path);
+    if (entry == Entry::Missing) return true;
+    if (entry == Entry::Unavailable) return fail(error, "MIGRATION_METADATA_READ_FAILED");
+    if (entry != Entry::RegularFile) return fail(error, "MIGRATION_METADATA_UNSAFE");
     QFile file(path);
     if (!file.open(QIODevice::ReadOnly))
         return fail(error, "MIGRATION_METADATA_READ_FAILED");
@@ -128,7 +133,9 @@ bool readObject(const QString &path, QJsonObject &result, QString *error)
 
 bool writeObject(const QString &path, const QJsonObject &object, QString *error)
 {
-    if (isLink(path) || (present(path) && !QFileInfo(path).isFile()))
+    const auto entry = RootManagementLock::probe(path);
+    if ((entry != Entry::Missing && entry != Entry::RegularFile)
+        || RootManagementLock::probe(QFileInfo(path).absolutePath()) != Entry::Directory)
         return fail(error, "MIGRATION_METADATA_UNSAFE");
     const auto bytes = QJsonDocument(object).toJson(QJsonDocument::Compact);
     if (bytes.size() > MaxMetadataBytes || object.isEmpty())
@@ -143,8 +150,9 @@ bool writeObject(const QString &path, const QJsonObject &object, QString *error)
 
 bool removeMetadata(const QString &path, QString *error)
 {
-    if (!present(path)) return true;
-    if (isLink(path) || !QFileInfo(path).isFile() || !QFile::remove(path))
+    const auto entry = RootManagementLock::probe(path);
+    if (entry == Entry::Missing) return true;
+    if (entry != Entry::RegularFile || !QFile::remove(path))
         return fail(error, "MIGRATION_METADATA_REMOVE_FAILED");
     return true;
 }
@@ -179,84 +187,79 @@ bool MigrationStore::validId(const QString &id)
     return re.match(id).hasMatch() && id != QStringLiteral("00000000-0000-0000-0000-000000000000");
 }
 
-MigrationStore::~MigrationStore()
-{
-#ifdef Q_OS_WIN
-    if (mLegacyLockGuard) CloseHandle(static_cast<HANDLE>(mLegacyLockGuard));
-#endif
-    mLock.reset();
-#ifdef Q_OS_WIN
-    if (mIndependentLockGuard) CloseHandle(static_cast<HANDLE>(mIndependentLockGuard));
-#endif
-    mIndependentLock.reset();
-}
+MigrationStore::~MigrationStore() = default;
 
 bool MigrationStore::open(const QString &configuredRoot, QString *error)
 {
     if (error) error->clear();
-    if (mLock || mIndependentLock || configuredRoot.trimmed().isEmpty())
-        return fail(error, "MIGRATION_ROOT_INVALID");
-    const QString absolute = QDir::cleanPath(QFileInfo(configuredRoot).absoluteFilePath());
-    const QFileInfo base(absolute);
-    if (QDir(absolute).isRoot() || base.fileName().isEmpty()
-        || !safeDirectory(base.absolutePath(), true, error))
-        return fail(error, "MIGRATION_ROOT_INVALID");
-
-    const QString parent = QFileInfo(base.absolutePath()).canonicalFilePath();
-    if (parent.isEmpty() || isLink(absolute) || (base.exists() && !base.isDir()))
-        return fail(error, "MIGRATION_ROOT_UNSAFE");
-    mBaseRoot = QDir(parent).filePath(base.fileName());
+    if (mRootLock.isLocked()) return fail(error, "MIGRATION_ROOT_INVALID");
+    if (!mRootLock.acquire(configuredRoot, error)) return false;
+    mBaseRoot = mRootLock.baseRoot();
     mActiveRoot = mBaseRoot;
 
-    QString key = mBaseRoot;
-#ifdef Q_OS_WIN
-    key = key.toCaseFolded();
-#endif
-    const QString suffix = QString::fromLatin1(
-        QCryptographicHash::hash(key.toUtf8(), QCryptographicHash::Sha256).toHex());
-    mStateDir = QDir(parent).filePath(".justdid-migration-" + suffix);
-    const auto independentPath = QDir(parent).filePath(".justdid-root-" + suffix + ".lock");
-    if (samePath(independentPath, mBaseRoot) || isLink(independentPath))
-        return fail(error, "MIGRATION_PATH_LINK");
-
-    // Acquire outside the user-cleanable history directory first. Every new
-    // binary uses this same absolute-root key; also hold the original lock
-    // so older binaries cannot concurrently open the same root.
-    auto independent = std::make_unique<QLockFile>(independentPath);
-    independent->setStaleLockTime(0);
-    if (!independent->tryLock(0)) return fail(error, independent->error() == QLockFile::LockFailedError
-        ? "MIGRATION_ROOT_IN_USE" : "MIGRATION_ROOT_LOCK_UNAVAILABLE");
-    if (samePath(mStateDir, mBaseRoot) || !safeDirectory(mStateDir, true, error)) return false;
-    const QString lockPath = QDir(mStateDir).filePath("root.lock");
-    if (isLink(lockPath)) return fail(error, "MIGRATION_PATH_LINK");
-    auto lock = std::make_unique<QLockFile>(lockPath);
-    lock->setStaleLockTime(0);
-    if (!lock->tryLock(0)) return fail(error, lock->error() == QLockFile::LockFailedError
-        ? "MIGRATION_ROOT_IN_USE" : "MIGRATION_ROOT_LOCK_UNAVAILABLE");
-
-#ifdef Q_OS_WIN
-    // Prevent accidentally unlinking a live lock on Windows. The native
-    // handles are released before QLockFile's own unlink in the destructor.
-    const auto guard = [](const QString &path) {
-        const auto native = nativeLongPath(path);
-        return CreateFileW(reinterpret_cast<LPCWSTR>(native.utf16()), GENERIC_READ,
-                           FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_EXISTING,
-                           FILE_ATTRIBUTE_NORMAL, nullptr);
-    };
-    auto independentGuard = guard(independentPath);
-    if (independentGuard == INVALID_HANDLE_VALUE)
-        return fail(error, "MIGRATION_ROOT_LOCK_GUARD_FAILED");
-    auto legacyGuard = guard(lockPath);
-    if (legacyGuard == INVALID_HANDLE_VALUE) {
-        CloseHandle(independentGuard);
-        return fail(error, "MIGRATION_ROOT_LOCK_GUARD_FAILED");
+    // An old transaction still contains absolute journal paths. It may only
+    // be recovered at its original location under the historical bridge;
+    // copying only the intent or rebasing a journal would be unsafe.
+    const auto legacy = mRootLock.legacyStateDir();
+    RootHistoryAdoption::LegacyKind kind{};
+    if (!RootHistoryAdoption::inspectLegacy(legacy, &kind, error)) return false;
+    if (kind == RootHistoryAdoption::LegacyKind::RequiresOriginalRecovery) {
+        if (!RootHistoryAdoption::emptyOrAbsentInternal(mRootLock.stateDir(), error))
+            return false;
+        if (!mRootLock.legacyWritable())
+            return fail(error, "MIGRATION_LEGACY_STATE_NOT_WRITABLE");
+        mUsingLegacyState = true;
+        mStateDir = legacy;
+        return openState(error);
     }
-    mIndependentLockGuard = independentGuard;
-    mLegacyLockGuard = legacyGuard;
-#endif
-    mIndependentLock = std::move(independent);
-    mLock = std::move(lock);
 
+    // Copy/verify only known completed records, never active generations or
+    // incomplete transactions. A durable copy marker permits safe retries
+    // and recognizes a read-only retained old history on subsequent starts.
+    mStateDir = mRootLock.stateDir();
+    if (!RootHistoryAdoption::adoptCompleted(legacy, mStateDir, error)
+        || !safeDirectory(mStateDir, true, error)
+        || !validateInternalState(error)) return false;
+    return openState(error);
+}
+
+bool MigrationStore::validateInternalState(QString *error) const
+{
+    if (RootManagementLock::probe(mStateDir) != Entry::Directory)
+        return fail(error, "MIGRATION_DIRECTORY_UNAVAILABLE");
+    const QSet<QString> directories{"receipts", "export-receipts", "backup-receipts",
+                                    "tasks", "replacement", "generations"};
+    const QSet<QString> files{"layout-state.json", "task.json", "replace-intent.json",
+                              "legacy-adoption.json"};
+    for (const auto &name : QDir(mStateDir).entryList(QDir::AllEntries | QDir::Hidden
+                                                   | QDir::System | QDir::NoDotAndDotDot)) {
+        const auto path = QDir(mStateDir).filePath(name);
+        const auto entry = RootManagementLock::probe(path);
+        if (directories.contains(name)) {
+            if (entry != Entry::Directory)
+                return fail(error, "MIGRATION_STATE_LAYOUT_CONFLICT");
+            // New roots never have an active legacy generation. Do not
+            // discard evidence if somebody manually moved such a directory.
+            if (name == "generations"
+                && !QDir(path).entryList(QDir::AllEntries | QDir::Hidden | QDir::System
+                                        | QDir::NoDotAndDotDot).isEmpty())
+                return fail(error, "LEGACY_ROOT_POINTER_MISSING");
+        } else if (!files.contains(name) || entry != Entry::RegularFile) {
+            return fail(error, "MIGRATION_STATE_LAYOUT_CONFLICT");
+        }
+    }
+    return true;
+}
+
+QString MigrationStore::transactionScope() const
+{
+    // Existing v1.2.5 journals were validated against the parent of the
+    // configured root. New journals are strictly within the configured root.
+    return mUsingLegacyState ? QFileInfo(mBaseRoot).absolutePath() : mBaseRoot;
+}
+
+bool MigrationStore::openState(QString *error)
+{
     if (!readObject(QDir(mStateDir).filePath("task.json"), mTask, error)) return false;
     if (!mTask.isEmpty() && !validTask(mTask))
         return fail(error, "MIGRATION_TASK_INVALID");
@@ -267,6 +270,11 @@ bool MigrationStore::open(const QString &configuredRoot, QString *error)
         || present(QDir(mStateDir).filePath("local-commit.json"))
         || (!mTask.isEmpty() && mTask.value("schema").toInt() != 2))
         return fail(error, "LEGACY_MIGRATION_UNFINISHED");
+    // Old unconfirmed v2 work cannot be relocated as completed history. A
+    // v2 intent was recovered above at its old path; any surviving task (for
+    // example a safely rolled back task) must be resolved by the old version.
+    if (mUsingLegacyState && !mTask.isEmpty())
+        return fail(error, "MIGRATION_LEGACY_UNFINISHED_V2");
 
     QJsonObject pointer, layout;
     if (!readObject(QDir(mStateDir).filePath("active-root.json"), pointer, error)
@@ -331,8 +339,9 @@ QString MigrationStore::transactionDir() const
 
 QString MigrationStore::legacyRoot(const QString &id) const
 {
-    if (!validId(id) || mStateDir.isEmpty()
-        || isLink(QDir(mStateDir).filePath("generations"))) return {};
+    if (!mUsingLegacyState || !validId(id) || mStateDir.isEmpty()) return {};
+    const auto parent = RootManagementLock::probe(QDir(mStateDir).filePath("generations"));
+    if (parent != Entry::Directory && parent != Entry::Missing) return {};
     const auto path = QDir(mStateDir).filePath("generations/" + id);
     return isLink(path) ? QString() : path;
 }
@@ -378,7 +387,7 @@ bool MigrationStore::resolveLegacyRoot(bool useLegacy, QString *error)
 bool MigrationStore::resolveLegacyRootImpl(bool useLegacy, bool automatic, QString *error)
 {
     if (error) error->clear();
-    if (!mLock || !mLock->isLocked() || mPrepared || mLegacyPointer.isEmpty())
+    if (!mRootLock.isLocked() || mPrepared || mLegacyPointer.isEmpty())
         return fail(error, "LEGACY_ROOT_CHOICE_INVALID");
     const auto old = legacyRoot(mLegacyPointer.value("importId").toString());
     MigrationData::RootInfo oldInfo, currentInfo;
@@ -405,17 +414,24 @@ bool MigrationStore::resolveLegacyRootImpl(bool useLegacy, bool automatic, QStri
 
 QString MigrationStore::taskDir(const QString &taskId) const
 {
-    if (mStateDir.isEmpty() || !validId(taskId)
-        || isLink(QDir(mStateDir).filePath("tasks"))) return {};
-    const auto path = QDir(mStateDir).filePath("tasks/" + taskId);
-    return isLink(path) ? QString() : path;
+    if (mStateDir.isEmpty() || !validId(taskId)) return {};
+    const auto parent = QDir(mStateDir).filePath("tasks");
+    const auto parentEntry = RootManagementLock::probe(parent);
+    if (parentEntry != Entry::Directory && parentEntry != Entry::Missing) return {};
+    const auto path = QDir(parent).filePath(taskId);
+    const auto entry = RootManagementLock::probe(path);
+    return entry == Entry::Directory || entry == Entry::Missing ? path : QString();
 }
 
 QString MigrationStore::candidateRoot(const QString &importId) const
 {
-    if (!validId(importId) || mStateDir.isEmpty() || isLink(transactionDir())) return {};
-    const auto path = QDir(transactionDir()).filePath("stage-" + importId);
-    return isLink(path) ? QString() : path;
+    if (!validId(importId) || mStateDir.isEmpty()) return {};
+    const auto parent = transactionDir();
+    const auto parentEntry = RootManagementLock::probe(parent);
+    if (parentEntry != Entry::Directory && parentEntry != Entry::Missing) return {};
+    const auto path = QDir(parent).filePath("stage-" + importId);
+    const auto entry = RootManagementLock::probe(path);
+    return entry == Entry::Directory || entry == Entry::Missing ? path : QString();
 }
 
 bool MigrationStore::saveTask(const QJsonObject &task, QString *error)
@@ -426,7 +442,7 @@ bool MigrationStore::saveTask(const QJsonObject &task, QString *error)
         if (present(QDir(mStateDir).filePath("replace-intent.json")))
             return fail(error, "MIGRATION_CLEANUP_PENDING");
     }
-    if (!mLock || !mLock->isLocked() || mPrepared || !validTask(task) || task.value("schema").toInt() != 2
+    if (!mRootLock.isLocked() || mPrepared || !validTask(task) || task.value("schema").toInt() != 2
         || (!mTask.isEmpty() && (task.value("taskId") != mTask.value("taskId")
                                || task.value("role") != mTask.value("role"))))
         return fail(error, "MIGRATION_TASK_CONFLICT");
@@ -438,30 +454,46 @@ bool MigrationStore::saveTask(const QJsonObject &task, QString *error)
 bool MigrationStore::clearTask(QString *error)
 {
     if (error) error->clear();
-    if (!mLock || !mLock->isLocked() || mPrepared)
+    if (!mRootLock.isLocked() || mPrepared)
         return fail(error, "MIGRATION_COMMIT_PREPARED");
     return clearTaskFile(error);
 }
 
 bool MigrationStore::removeOwnedTree(const QString &path) const
 {
-    if (path.isEmpty()) return false;
-    if (!present(path)) return true;
-    const QFileInfo node(path);
-    if (isLink(path) || !node.isDir() || samePath(path, mActiveRoot)) return false;
+    if (path.isEmpty() || !mRootLock.isLocked()) return false;
     const auto base = QFileInfo(mStateDir).canonicalFilePath();
-    const auto canonical = node.canonicalFilePath();
-    if (base.isEmpty() || canonical.isEmpty()
+    if (base.isEmpty() || RootManagementLock::probe(mStateDir) != Entry::Directory)
+        return false;
+    const auto absolute = QDir::cleanPath(QFileInfo(path).absoluteFilePath());
+    const auto relative = QDir(base).relativeFilePath(absolute);
+    const auto parts = relative.split('/');
+    // A caller may delete only one of the specific task, stage or old
+    // generation subtrees. Never remove the state dir, root or live data.
+    if (parts.size() != 2 || samePath(path, mActiveRoot)) return false;
+    const auto &group = parts.at(0);
+    const auto &name = parts.at(1);
+    if (!((group == "tasks" && validId(name))
+          || (group == "replacement" && name.startsWith("stage-") && validId(name.mid(6)))
+          || (mUsingLegacyState && group == "generations" && validId(name)))) return false;
+    const auto entry = RootManagementLock::probe(absolute);
+    if (entry == Entry::Missing) return true;
+    if (entry != Entry::Directory) return false;
+    const auto canonical = QFileInfo(absolute).canonicalFilePath();
+    if (canonical.isEmpty() || !samePath(canonical, absolute)
         || !canonical.startsWith(base + '/', Qt::CaseInsensitive)) return false;
-    QDirIterator it(path, QDir::AllEntries | QDir::Hidden | QDir::System | QDir::NoDotAndDotDot,
+    QDirIterator it(absolute, QDir::AllEntries | QDir::Hidden | QDir::System | QDir::NoDotAndDotDot,
                     QDirIterator::Subdirectories);
-    while (it.hasNext()) if (isLink(it.next())) return false;
-    return QDir(path).removeRecursively();
+    while (it.hasNext()) {
+        const auto child = RootManagementLock::probe(it.next());
+        if (child != Entry::RegularFile && child != Entry::Directory) return false;
+    }
+    return QDir(absolute).removeRecursively();
 }
 
 bool MigrationStore::discardTemporary(const QString &taskId, bool discardCandidate)
 {
-    if (!validId(taskId) || !mLock || !mLock->isLocked() || mPrepared || !mTask.isEmpty())
+    if (!validId(taskId) || !mRootLock.isLocked() || mPrepared || !mTask.isEmpty())
         return false;
     const bool taskGone = removeOwnedTree(taskDir(taskId));
     const bool complete = taskGone && (!discardCandidate || removeOwnedTree(candidateRoot(taskId)));
@@ -481,7 +513,7 @@ QJsonObject MigrationStore::readReceipt(const QString &directory, const QString 
 {
     if (error) error->clear();
     QJsonObject result;
-    if (!mLock || !mLock->isLocked() || !validId(exportId)) {
+    if (!mRootLock.isLocked() || !validId(exportId)) {
         fail(error, "MIGRATION_RECEIPT_REQUEST_INVALID");
         return {};
     }
@@ -504,7 +536,7 @@ QJsonObject MigrationStore::receipt(const QString &exportId, QString *error) con
 QJsonObject MigrationStore::lastImportReceipt(QString *error) const
 {
     if (error) error->clear();
-    if (!mLock || !mLock->isLocked()) {
+    if (!mRootLock.isLocked()) {
         fail(error, "MIGRATION_RECEIPT_REQUEST_INVALID");
         return {};
     }
@@ -551,7 +583,7 @@ bool MigrationStore::saveExportReceipt(const QString &exportId, const QJsonObjec
                                        QString *error)
 {
     if (error) error->clear();
-    if (!mLock || !mLock->isLocked() || !validReceipt(receipt, exportId, "EXPORT_DELIVERED")
+    if (!mRootLock.isLocked() || !validReceipt(receipt, exportId, "EXPORT_DELIVERED")
         || mTask.value("role").toString() != "export"
         || mTask.value("taskId").toString() != exportId
         || mTask.value("manifestHash") != receipt.value("manifestHash"))
@@ -573,7 +605,7 @@ bool MigrationStore::prepareCommit(const QString &importId, const QString &expor
                                    QString *error)
 {
     if (error) error->clear();
-    if (!mLock || !mLock->isLocked() || mPrepared || !mTask.value("confirmed").toBool() || !validId(importId)
+    if (!mRootLock.isLocked() || mPrepared || !mTask.value("confirmed").toBool() || !validId(importId)
         || !validId(exportId) || !validHash(manifestHash)
         || mTask.value("role").toString() != "import"
         || mTask.value("taskId").toString() != importId
@@ -603,7 +635,7 @@ bool MigrationStore::prepareCommit(const QString &importId, const QString &expor
 
 bool MigrationStore::completePreparedCommit(QString *error)
 {
-    if (!mLock || !mLock->isLocked() || !mPrepared)
+    if (!mRootLock.isLocked() || !mPrepared)
         return fail(error, "MIGRATION_COMMIT_NOT_PREPARED");
     if (!recoverReplacement(error)) return false;
     if (mTask.value("state").toString() == "FAILED")
@@ -620,7 +652,7 @@ bool MigrationStore::localTask(const QJsonObject &task)
 bool MigrationStore::hasImportedBackup(const QString &hash, QString *error) const
 {
     if (error) error->clear();
-    if (!mLock || !mLock->isLocked() || !validHash(hash))
+    if (!mRootLock.isLocked() || !validHash(hash))
         return fail(error, "BACKUP_RECEIPT_REQUEST_INVALID");
     const auto dir = QDir(mStateDir).filePath("backup-receipts");
     if (!present(dir)) return false;
@@ -637,7 +669,7 @@ bool MigrationStore::hasImportedBackup(const QString &hash, QString *error) cons
 bool MigrationStore::prepareLocalCommit(const QString &id, const QString &hash, QString *error)
 {
     if (error) error->clear();
-    if (!mLock || !mLock->isLocked() || mPrepared || !mTask.value("confirmed").toBool() || !validId(id) || !validHash(hash)
+    if (!mRootLock.isLocked() || mPrepared || !mTask.value("confirmed").toBool() || !validId(id) || !validHash(hash)
         || mTask.value("role").toString() != "local-import" || mTask.value("taskId").toString() != id)
         return fail(error, "BACKUP_COMMIT_REQUEST_INVALID");
     QString check;
@@ -728,7 +760,7 @@ bool MigrationStore::finalizeReplacement(QJsonObject &intent, QString *error)
 bool MigrationStore::cleanupIntent(const QJsonObject &intent)
 {
     const auto kind = intent.value("kind").toString(), id = intent.value("id").toString();
-    ReplacementTransaction tx(transactionDir(), QFileInfo(mBaseRoot).absolutePath());
+    ReplacementTransaction tx(transactionDir(), transactionScope());
     QString cleanupError;
     if (tx.exists() && (!tx.committed() || !tx.cleanup(&cleanupError))) return false;
     if (!removeOwnedTree(candidateRoot(id))) return false;
@@ -744,9 +776,9 @@ bool MigrationStore::cleanupIntent(const QJsonObject &intent)
 
 bool MigrationStore::markDatabaseInitialized(QString *error)
 {
-    if (!mLayoutKnown) { mDatabaseInitialized = true; return true; }
-    if (!mLock || !mLock->isLocked() || mPrepared)
+    if (!mRootLock.isLocked() || mPrepared)
         return fail(error, "MIGRATION_DATABASE_NOT_READY");
+    if (!mLayoutKnown) { mDatabaseInitialized = true; return true; }
     const auto db = QDir(mBaseRoot).filePath("just_do.db");
     if (!QFileInfo(db).isFile() || isLink(db))
         return fail(error, "MIGRATION_COMMITTED_DATABASE_MISSING");
@@ -767,7 +799,7 @@ bool MigrationStore::markDatabaseInitialized(QString *error)
 bool MigrationStore::takeAutomaticLegacyMigrationNotice(QString *error)
 {
     if (error) error->clear();
-    if (!mDatabaseInitialized || !mLayoutKnown || !mLock || !mLock->isLocked() || mPrepared)
+    if (!mDatabaseInitialized || !mLayoutKnown || !mRootLock.isLocked() || mPrepared)
         return false;
     const auto path = QDir(mStateDir).filePath("layout-state.json");
     QJsonObject layout;
@@ -783,7 +815,7 @@ bool MigrationStore::takeAutomaticLegacyMigrationNotice(QString *error)
 
 void MigrationStore::pruneEmptyStateDirs()
 {
-    if (!mLock || !mLock->isLocked() || mPrepared || !mTask.isEmpty()) return;
+    if (!mRootLock.isLocked() || mPrepared || !mTask.isEmpty()) return;
     const QDir state(mStateDir);
     for (const auto *name : {"tasks", "replacement", "generations"}) {
         const auto path = state.filePath(QString::fromLatin1(name));
@@ -796,7 +828,7 @@ void MigrationStore::pruneEmptyStateDirs()
 
 void MigrationStore::pruneDeliveredExports()
 {
-    if (!mLock || !mLock->isLocked() || mPrepared || !mTask.isEmpty()) return;
+    if (!mRootLock.isLocked() || mPrepared || !mTask.isEmpty()) return;
     const auto tasksPath = QDir(mStateDir).filePath("tasks");
     if (isLink(tasksPath) || !QFileInfo(tasksPath).isDir()) return;
     const auto entries = QDir(tasksPath).entryList(QDir::Dirs | QDir::Hidden |
@@ -826,7 +858,7 @@ void MigrationStore::pruneDeliveredExports()
 
 void MigrationStore::finishCleanup()
 {
-    if (!mLock || !mLock->isLocked() || mPrepared) return;
+    if (!mRootLock.isLocked() || mPrepared) return;
     if (!markDatabaseInitialized(nullptr)) return;
     QJsonObject intent;
     if (readObject(QDir(mStateDir).filePath("replace-intent.json"), intent, nullptr)
@@ -835,6 +867,43 @@ void MigrationStore::finishCleanup()
     // then remove only definitely empty owned parent directories.
     pruneDeliveredExports();
     pruneEmptyStateDirs();
+}
+
+bool MigrationStore::finalizeStateLayout(QString *error)
+{
+    if (error) error->clear();
+    if (!mRootLock.isLocked() || !mDatabaseInitialized || mPrepared)
+        return fail(error, "MIGRATION_DATABASE_NOT_READY");
+
+    finishCleanup();
+    const auto legacy = mRootLock.legacyStateDir();
+    if (mUsingLegacyState) {
+        // The official database is now verified open, so cleanup may have
+        // finalized the original-path transaction. Move history only after
+        // the old generation/journal/task is completely gone.
+        if (!mTask.isEmpty())
+            return fail(error, "MIGRATION_LEGACY_UNFINISHED_V2");
+        RootHistoryAdoption::LegacyKind kind{};
+        if (!RootHistoryAdoption::inspectLegacy(legacy, &kind, error)) return false;
+        if (kind == RootHistoryAdoption::LegacyKind::RequiresOriginalRecovery)
+            return fail(error, "MIGRATION_LEGACY_RECOVERY_REQUIRED");
+        const auto internal = mRootLock.stateDir();
+        if (!RootHistoryAdoption::adoptCompleted(legacy, internal, error)
+            || !safeDirectory(internal, true, error))
+            return false;
+        mStateDir = internal;
+        mUsingLegacyState = false;
+        if (!validateInternalState(error)) return false;
+    }
+
+    // Only now is it safe to clear matched old records. A known read-only
+    // historical sibling is retained with the verified adoption marker.
+    if (!legacy.isEmpty() && mRootLock.legacyWritable()) {
+        if (!RootHistoryAdoption::cleanupAdopted(legacy, mStateDir, error))
+            return false;
+        mRootLock.markLegacyCleanupReady();
+    }
+    return true;
 }
 
 bool MigrationStore::recordRollback(QJsonObject &intent, QString *error)
@@ -848,7 +917,7 @@ bool MigrationStore::recordRollback(QJsonObject &intent, QString *error)
         mTask["confirmed"] = false;
         if (!writeObject(state.filePath("task.json"), mTask, error)) return false;
     }
-    ReplacementTransaction tx(transactionDir(), QFileInfo(mBaseRoot).absolutePath());
+    ReplacementTransaction tx(transactionDir(), transactionScope());
     if (tx.exists() && (!tx.rolledBack() || !tx.cleanup(error))) return false;
     if (intent.value("kind").toString() == "legacy"
         && !removeOwnedTree(candidateRoot(intent.value("id").toString()))) return false;
@@ -864,7 +933,7 @@ bool MigrationStore::recoverReplacement(QString *error)
     const QDir state(mStateDir);
     QJsonObject intent;
     if (!readObject(state.filePath("replace-intent.json"), intent, error)) return false;
-    ReplacementTransaction tx(transactionDir(), QFileInfo(mBaseRoot).absolutePath());
+    ReplacementTransaction tx(transactionDir(), transactionScope());
     if (intent.isEmpty()) {
         if (tx.exists()) return fail(error, "MIGRATION_JOURNAL_ORPHANED");
         const auto directory = transactionDir();

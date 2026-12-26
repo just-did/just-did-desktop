@@ -1,8 +1,17 @@
 #include "core/FileManager.h"
+#include "core/TransferData.h"
+#include "core/DatabaseManager.h"
+#include "core/DataManager.h"
 #include "service/NetworkAddressSelector.h"
 
 #include <QCoreApplication>
 #include <QFile>
+#include <QFileInfo>
+#include <QDir>
+#include <QProcess>
+#ifndef Q_OS_WIN
+#include <filesystem>
+#endif
 #include <QTemporaryDir>
 #include <iostream>
 
@@ -112,12 +121,97 @@ bool testNetworkAddressSelection()
     return ok;
 }
 
+bool testInternalTransferPaths()
+{
+    QTemporaryDir temp;
+    if (!expect(temp.isValid(), "transfer temp root")) return false;
+    const QString root = temp.filePath("root");
+    const QString id = QStringLiteral("61234567-1234-4321-9876-123456789012");
+    const QString id2 = QStringLiteral("71234567-1234-4321-9876-123456789012");
+    const QString task = root + "/.justdid/tasks/" + id;
+    const QString snapshot = task + "/snapshot";
+    const QString qrSnapshot = task + "/snapshot-" + id2;
+    const QString qrExport = task + "/export-a1b2c3/snapshot";
+    const QString candidate = root + "/.justdid/replacement/stage-" + id;
+    const auto write = [](const QString &path, const QByteArray &bytes) {
+        QFile file(path);
+        return QDir().mkpath(QFileInfo(path).absolutePath())
+            && file.open(QIODevice::WriteOnly) && file.write(bytes) == bytes.size();
+    };
+    QString error;
+    if (!expect(QDir().mkpath(root), "create transfer root")) return false;
+    {
+        DatabaseManager db;
+        if (!expect(db.open(root + "/just_do.db"), "initialize transfer database")) return false;
+        FileManager files(root);
+        DataManager data(&files, &db);
+        if (!expect(data.addRecord(2026, 7, 23, "10:00", "synthetic") == ErrorCode::Success,
+                    "create isolated diary")) return false;
+        if (!expect(db.checkpointAndClose(&error), "checkpoint transfer database")) return false;
+    }
+    TransferData::RootInfo original, after;
+    bool ok = expect(TransferData::inspectRoot(root, &original, &error), "inspect transfer root");
+    ok &= expect(write(root + "/.justdid/private-state", "not diary"), "write synthetic state");
+    ok &= expect(write(root + "/.justdid.lock", "not diary"), "write synthetic lock");
+    ok &= expect(TransferData::createSnapshot(root, snapshot, &error), "local internal snapshot");
+    ok &= expect(TransferData::createSnapshot(root, qrSnapshot, &error), "QR internal snapshot");
+    ok &= expect(TransferData::createSnapshot(root, qrExport, &error), "QR temporary export snapshot");
+    TransferData::Preview preview;
+    ok &= expect(TransferData::analyzeImport(root, qrSnapshot, &preview, &error)
+        && preview.counts.existing == 1 && preview.counts.added == 1, "internal preview");
+    ok &= expect(TransferData::buildCandidate(root, snapshot, candidate, nullptr, &error),
+                 "fixed internal replacement staging");
+    ok &= expect(TransferData::inspectRoot(root, &after, &error) && original.digest == after.digest,
+                 "state and lock excluded from business digest");
+    for (const auto &path : {snapshot, qrSnapshot, qrExport, candidate}) {
+        ok &= expect(!QFileInfo::exists(path + "/.justdid") && !QFileInfo::exists(path + "/.justdid.lock"),
+                     "state and lock excluded from output");
+    }
+    ok &= expect(!TransferData::createSnapshot(root, root + "/data/rogue", &error)
+                 && !QFileInfo::exists(root + "/data/rogue"), "deny business data nested output");
+    ok &= expect(!TransferData::createSnapshot(root, root + "/.justdid/tasks/rogue/snapshot", &error),
+                 "deny non-UUID task path");
+    ok &= expect(!TransferData::createSnapshot(root, task + "/snapshot-rogue", &error),
+                 "deny arbitrary snapshot suffix");
+    ok &= expect(!TransferData::createSnapshot(root, task + "/not-created/../snapshot-" + id, &error),
+                 "deny lexical traversal into valid managed path");
+    ok &= expect(!TransferData::buildCandidate(root, snapshot, task + "/snapshot-" + id, nullptr, &error),
+                 "deny using a snapshot location as replacement stage");
+    ok &= expect(!TransferData::buildCandidate(root, snapshot, snapshot + "/child", nullptr, &error),
+                 "deny overlapping snapshot and candidate");
+    const QString external = temp.filePath("external");
+    ok &= expect(TransferData::createSnapshot(root, external, &error)
+                 && TransferData::analyzeImport(root, external, &preview, &error), "preserve disjoint path support");
+    // A junction/symlink at a managed ancestor must never redirect an internal snapshot externally.
+    const QString link = root + "/.justdid/tasks/" + QStringLiteral("81234567-1234-4321-9876-123456789012");
+    const QString target = temp.filePath("link-target");
+    QDir().mkpath(target);
+#ifdef Q_OS_WIN
+    const bool linked = QProcess::execute("cmd.exe", {"/d", "/c", "mklink", "/J",
+        QDir::toNativeSeparators(link), QDir::toNativeSeparators(target)}) == 0;
+#else
+    std::error_code ec;
+    std::filesystem::create_directory_symlink(target.toStdString(), link.toStdString(), ec);
+    const bool linked = !ec;
+#endif
+    if (linked) {
+        ok &= expect(!TransferData::createSnapshot(root, link + "/snapshot", &error),
+                     "deny reparse/symlink ancestor");
+        ok &= expect(!QFileInfo::exists(target + "/snapshot"), "linked target must not be modified");
+        QDir().rmdir(link);
+    } else {
+        std::cerr << "SKIP: filesystem did not permit isolated link creation\n";
+    }
+    return ok;
+}
+
+
 }
 
 int main(int argc, char *argv[])
 {
     QCoreApplication app(argc, argv);
     const bool ok = testNormalization() && testParsing() && testRoundTripAndWrite()
-        && testNetworkAddressSelection();
+        && testNetworkAddressSelection() && testInternalTransferPaths();
     return ok ? 0 : 1;
 }

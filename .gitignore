@@ -14,6 +14,10 @@ dist/
 /config.yml
 /just_do.db
 /just-did-data/
+.justdid/
+.justdid.lock
+.justdid-migration-*/
+.justdid-root-*.lock
 logs/
 data/
 qt_debug.log
