@@ -2,6 +2,10 @@
 
 「刚刚做了什么」日报系统的**电脑端**，是整个系统的**唯一权威数据源**。它在本机记录日常事务、通过局域网 HTTP 服务接收手机端提交的数据，并全量存储所有日报内容。配合手机端 App 使用：电脑端启动服务后，手机扫码即可接入提交。
 
+## 版本更新
+
+- **桌面端 v1.2.5**：扫码迁移与备份导入改为预览后确认合并，完成后恢复配置数据根并加强异常恢复、旧版归位与启动安全保护；日常同步改用 Qt Network + MIT llhttp，保持 Android v1.2.3 协议兼容，补齐发行许可告示及对应源码资产。[完整更新说明](docs/releases/v1.2.5.md)
+
 ## 功能特性
 
 - **悬浮输入窗**：屏幕右侧始终置顶的快捷记录窗口，未激活时缩起、单击展开输入、双击唤起主窗口
@@ -71,7 +75,7 @@
 
 - Windows 10/11
 - Visual Studio 2022（含「使用 C++ 的桌面开发」工作负载）
-- Qt 6.8 `msvc2022_64` 套件（需含 Qt HTTP Server 模块，Qt 6.4+ 已随 Qt 基础模块提供）
+- Qt 6.8.3 `msvc2022_64` 套件（Qt Network、Qt Quick、Qt SQL 等；不需安装 Qt HTTP Server 或 Qt WebSockets）
 - CMake 3.20+
 
 yaml-cpp 与 minizip-ng 由 CMake FetchContent 自动拉取，无需手动安装，但**首次配置需要联网**。
@@ -112,8 +116,8 @@ powershell -ExecutionPolicy Bypass -File scripts/package.ps1
 
 脚本会配置并构建 Release，再用 **同一套 Qt** 的 `windeployqt` 部署 Qt DLL、QML、Windows 平台和 SQLite 插件。以前需要先编译出 `JustDid.exe`；现在首次直接运行打包脚本即可。默认使用独立的 `build/portable/`，不覆盖原 `build/src/Release/`。打包需 CMake 3.21+（Visual Studio 2022 生成器）、MSVC x64 运行库和 Qt 套件；首次配置仍需联网下载 CMake 依赖。
 
-- 默认输出 `dist/JustDid_v<版本>_portable.zip`。解压整个目录后双击 `JustDid.exe`，不要只复制 EXE。脚本只保留新 ZIP，自动清理它本次创建的暂存目录，不覆盖已有的解压目录。包里不包含本机配置、日志、日报、数据库或开发产物；不改变已有的用户数据存储方式。
-- 默认取 `CMakeLists.txt` 的版本，原有 `-Version` 参数仍保留，可覆盖**本地产物文件名**，不会改 EXE 的内嵌版本。正式发布时同步更新 `CMakeLists.txt` 和 `src/app.rc` 的版本。
+- 默认输出 `dist/JustDid_v<版本>_portable.zip` 与匹配的 `dist/JustDid_v<版本>_corresponding-source.zip`。运行应用只需解压完整便携 ZIP 后双击 `JustDid.exe`，不要只复制 EXE；源码 ZIP 单独提供许可证、对应源码和可替换/重链接说明。脚本只清理本次创建的暂存目录，不覆盖已有解压目录或已发行的资产。便携包不含本机配置、日志、日报、数据库或开发产物。
+- 默认取 `CMakeLists.txt` 的版本，原有 `-Version` 参数仍保留，可覆盖**本地产物文件名**，不会改 EXE 的内嵌版本。正式发布时同步更新 `CMakeLists.txt` 和 `src/app.rc` 的版本，并在 `docs/releases/v<版本>.md` 保存对应更新说明。
 - 加 `-RunTests` 在打包前运行 CTest。可用 `-QtRoot` 指定 Qt 套件根目录、用 `-BuildDir` 和 `-DistDir` 指定构建和输出目录；现有的 `JUSTDID_CMAKE` 和 `JUSTDID_WINDEPLOYQT` 环境变量仍支持。重复打包会复用匹配的构建缓存；若更换 Qt、VS 套件或缓存不匹配，用新的 `-BuildDir`，脚本不会删除已有构建目录。示例：
 
 ```powershell
@@ -124,14 +128,14 @@ powershell -ExecutionPolicy Bypass -File scripts/package.ps1 -RunTests -QtRoot D
 
 | 触发方式 | 构建的代码 | 下载位置 |
 | --- | --- | --- |
-| 在 **Windows portable release** 工作流点 **Run workflow** | 远端 `main` 在检出时的最新提交，与触发页面所选分支无关 | 该次运行的 **Artifacts**，ZIP 文件名带短提交号，并附 SHA-256；不会创建 Release |
-| 推送新正式版本标签（如 `v1.1.2`） | 标签指向的提交 | 测试通过后创建同名 **GitHub Release 草稿**（验收后手动公开），附绿色 ZIP 和 SHA-256 |
+| 在 **Windows portable release** 工作流点 **Run workflow** | 远端 `main` 在检出时的最新提交，与触发页面所选分支无关 | 该次运行的 **Artifacts**，便携 ZIP 文件名带短提交号，含匹配对应源码 ZIP 及各自 SHA-256；不会创建 Release |
+| 推送新正式版本标签（如 `v1.1.2`） | 标签指向的提交 | 测试通过后创建同名 **GitHub Release 草稿**（验收后手动公开），附便携 ZIP、对应源码 ZIP 及各自 SHA-256 校验文件 |
 
-先把工作流合入 `main`；打正式标签前确认对应提交已包含工作流。标签的版本号必须与 CMake 和 EXE 资源版本一致。不要移动旧标签或用重跑覆盖已发布的资产。当前只生成绿色 ZIP，不生成安装包。
+先把工作流合入 `main`；打正式标签前确认对应提交已包含工作流。标签的版本号必须与 CMake 和 EXE 资源版本一致。不要移动旧标签或用重跑覆盖已发布的资产。当前生成绿色便携 ZIP 与独立对应源码 ZIP，不生成安装包。
 
 工作流会在另一台没有安装 Qt 套件的 Windows Runner 上解压并检查应用能否启动。首次公开发布前，仍建议把 ZIP 拷到没装 Qt、Visual Studio 的 Windows 10/11，解压运行，新增一条测试记录、退出再打开核对记录。不要用自己的日报目录做该验收。
 
-**公开分发前**：先确认 Qt HTTP Server 及整个二进制包所适用的许可、告示和对应源码提供义务；项目的 Apache-2.0 文件不替代依赖许可。参见 [Qt 官方许可说明](https://www.qt.io/development/open-source-lgpl-obligations)。核对完成前，不要推送发布标签或对外分享测试包。
+**正式分发前**：流水线校验实际组件、许可告示和 Qt LGPL 精确对应源码资产，发行包需同时提供源码 ZIP 及校验值。Mesa/LLVM 保留官方软件渲染器，校验 Qt 官方预编译档、二进制 SHA、归属及原始许可；未取得的 Qt 修改版构建配方如实披露，上游参考源码不冒充该修改版。`-LocalAuditOnly` 仅用于本地测试，禁止对外发行。详见 [发行许可、源码和可替换说明](docs/issue15-license.md)。
 
 ## HTTP API
 
@@ -189,11 +193,13 @@ powershell -ExecutionPolicy Bypass -File scripts/package.ps1 -RunTests -QtRoot D
 
 | 组件 | 许可证 |
 |------|--------|
-| Qt 6.8 基础模块 | 按实际使用模块及套件随附许可核对 |
-| Qt HTTP Server 6.8.3 | [模块源码许可标记](https://github.com/qt/qthttpserver/blob/v6.8.3/src/httpserver/qhttpserver.h)：GPL-3.0-only 或 Qt 商业许可，不按 LGPL 处理 |
+| Qt 6.8.3 基础模块（Qt Network/Quick/SQL/SVG 等） | LGPL-3.0 选项；实际文件、SBOM 和对应源码见发行资产 |
+| llhttp 9.5.0 | MIT；替换 Qt HTTP Server 作为 HTTP 解析器 |
 | yaml-cpp | MIT |
 | minizip-ng（含 zlib） | zlib License |
 | qrcodegen（Project Nayuki） | MIT |
+| Mesa llvmpipe 11.2.2 / LLVM 3.6.2 | MIT / Boost / NCSA 等（官方归属、原始许可和上游参考源码随包；Qt 修改版配方未取得） |
+| Microsoft VC Runtime / D3DCompiler | Microsoft 再分发条款（非开源） |
 
 ## 致谢
 

@@ -1,0 +1,57 @@
+{
+  "name": "llhttp",
+  "version": "9.5.0",
+  "release": "release/v9.5.0",
+  "commit": "ef74aca5c673d6f682214a63ec9f5d23aff977f4",
+  "source_url": "https://github.com/nodejs/llhttp/tree/ef74aca5c673d6f682214a63ec9f5d23aff977f4",
+  "archive_url": "https://codeload.github.com/nodejs/llhttp/tar.gz/ef74aca5c673d6f682214a63ec9f5d23aff977f4",
+  "archive_sha256": "00f3865dca2eefc444a0ba8fa030bc91a0b314e1de79b0463429261f41252822",
+  "license": "MIT",
+  "files": {
+    "LICENSE": {
+      "git_blob_sha1": "23682c03875844d5becc72ab477a3f9056b6d888",
+      "sha256": "628168d68bb5a8a17e0bbefb3bd74e326e1edc20583d76f52f457c82c921867d",
+      "bytes": 1069
+    },
+    "LICENSE-MIT": {
+      "git_blob_sha1": "6c1512dd6bcd6de314673f8c2c7ff3fd6139f28e",
+      "sha256": "ebca854e0134cd256d673627c20499f42577eb74bacf08b9f25b626a73c91277",
+      "bytes": 1105
+    },
+    "README.md": {
+      "git_blob_sha1": "ef4fbf51c886d257e172ac6f619123c39f6348e9",
+      "sha256": "f62606096e4c2b9a785110f1a64cc618ec1816e253e3d989601b19e674506cbc",
+      "bytes": 21250
+    },
+    "include/llhttp.h": {
+      "git_blob_sha1": "306964f466221cda50062a01c8c149e93108b52b",
+      "sha256": "47ecc66bbd19aa6a50c16d4e3a1b3ece50a687a4bbc08defd719056a5e5f6d1a",
+      "bytes": 31638
+    },
+    "src/api.c": {
+      "git_blob_sha1": "500bbf2a1f892c4c69f5ef93814e8a4e732809c0",
+      "sha256": "5991f488c37fd8ac14a6601ec66cf314894c3ab17136bf1b4a334fd56ad8996c",
+      "bytes": 15185
+    },
+    "src/http.c": {
+      "git_blob_sha1": "1ab91a55796e01bc7bda2b96cdcda6419857c386",
+      "sha256": "a1f2b23168f8e9b5bfa464c89027d3ca259fc649ae3d7e72bfff997d1aeb5d72",
+      "bytes": 5209
+    },
+    "src/llhttp.c": {
+      "git_blob_sha1": "70df9fa562b7f5b603e02f50a7f637976689a150",
+      "sha256": "a40d8546ea80981acab811bade686fbeaf2d595ffce158de81f965ddd189f36b",
+      "bytes": 327383
+    },
+    "src/llhttp_sse42.c": {
+      "git_blob_sha1": "1387e31969317b9e2b6b278c8f6c6e1d6a2ff019",
+      "sha256": "cfc14acf885060d2da48b9716ac946a021a13009a7c05fa3d61ac2d930e90d3d",
+      "bytes": 340
+    },
+    "src/llhttp_sse42_rename.h": {
+      "git_blob_sha1": "33283b5ed0616c7b1a398af6c83d774b273c96f9",
+      "sha256": "3bfbd1f0845301b8231ef82b56d8a2285a066862ae7e30d379dbcdf0b8402cf2",
+      "bytes": 5744
+    }
+  }
+}

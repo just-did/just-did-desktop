@@ -1,190 +1,230 @@
 #include "HttpServer.h"
+#include "HttpConnection.h"
 #include "SyncService.h"
 #include "core/LogManager.h"
 #include "NetworkAddressSelector.h"
 
-#include <QHttpServer>
 #include <QTcpServer>
+#include <QTcpSocket>
 #include <QJsonDocument>
 #include <QJsonObject>
 #include <QNetworkInterface>
+#include <QTimer>
+#include <QThread>
+
+namespace {
+HttpResponse jsonResponse(int status, const QJsonObject &value) {
+    return {status, "application/json", QJsonDocument(value).toJson(QJsonDocument::Compact)};
+}
+bool validOptions(const HttpServer::Options &o) {
+    return o.maxConnections > 0 && o.maxConnections <= 128 &&
+        o.maxHeaderBytes > 0 && o.maxHeaderBytes <= 1024 * 1024 &&
+        o.maxTargetBytes > 0 && o.maxTargetBytes <= o.maxHeaderBytes &&
+        o.maxHeaderCount > 0 && o.maxHeaderCount <= 1024 &&
+        o.maxJsonBodyBytes > 0 && o.maxJsonBodyBytes <= 128 * 1024 * 1024 &&
+        o.maxSubmitBodyBytes > 0 && o.maxSubmitBodyBytes <= 128 * 1024 * 1024 &&
+        o.maxAggregateBodyBytes > 0 && o.maxAggregateBodyBytes <= 256 * 1024 * 1024 &&
+        o.headerTimeoutMs > 0 && o.bodyIdleTimeoutMs > 0 && o.requestTimeoutMs > 0 &&
+        o.writeIdleTimeoutMs > 0 && o.keepAliveTimeoutMs > 0;
+}
+}
 
 HttpServer::HttpServer(SyncService *syncService, QObject *parent)
-    : QObject(parent), mSyncService(syncService),
-      mServer(nullptr), mTcpServer(nullptr)
+    : HttpServer(syncService, Options{}, parent)
 {
 }
-
-HttpServer::~HttpServer()
+HttpServer::HttpServer(SyncService *syncService, const Options &options, QObject *parent)
+    : QObject(parent), mSyncService(syncService), mOptions(options)
 {
-    stop();
 }
+HttpServer::~HttpServer() { stop(); }
 
 bool HttpServer::start(int port)
 {
     return startOnAddress(port, selectLanAddress(networkCandidates()));
 }
-
 bool HttpServer::startOnAddress(int port, const QString &address)
 {
-    if (mTcpServer || port < 0 || port > 65535) return false;
+    if (mTcpServer || port < 0 || port > 65535 || !mSyncService ||
+        !validOptions(mOptions) || QThread::currentThread() != thread() ||
+        mSyncService->thread() != thread()) return false;
     const QHostAddress host(address);
     if (host.protocol() != QAbstractSocket::IPv4Protocol || host.toIPv4Address() == 0) return false;
-
     auto *tcp = new QTcpServer(this);
-    auto *http = new QHttpServer(this);
-    if (!tcp->listen(host, static_cast<quint16>(port)) || !http->bind(tcp)) {
-        delete http;
+    tcp->setMaxPendingConnections(mOptions.maxConnections);
+    tcp->setListenBacklogSize(mOptions.maxConnections);
+    if (!tcp->listen(host, static_cast<quint16>(port))) {
         delete tcp;
         return false;
     }
     mTcpServer = tcp;
-    mServer = http;
     mAddress = host.toString();
     mPort = tcp->serverPort();
     mActivity.invalidate();
-    setupRoutes();
+    const auto generation = ++mGeneration;
+    connect(tcp, &QTcpServer::newConnection, this, [this, tcp, generation] {
+        acceptPending(tcp, generation);
+    });
     emit started(mPort);
     return true;
 }
-
+bool HttpServer::isCurrent(quint64 generation) const
+{
+    return mTcpServer && generation == mGeneration;
+}
+void HttpServer::acceptPending(QTcpServer *listener, quint64 generation)
+{
+    if (!isCurrent(generation) || listener != mTcpServer) return;
+    while (listener->hasPendingConnections()) {
+        auto *socket = listener->nextPendingConnection();
+        if (!socket) break;
+        if (mConnections.size() >= mOptions.maxConnections) {
+            rejectConnection(socket, generation);
+            continue;
+        }
+        auto *connection = new HttpConnection(*this, socket, generation);
+        mConnections.insert(connection);
+        connection->begin();
+    }
+}
+void HttpServer::rejectConnection(QTcpSocket *socket, quint64 generation)
+{
+    // Refuse overload explicitly where possible, but bound even rejection
+    // sockets so repeated connection floods cannot grow unbounded objects.
+    if (mRejected >= mOptions.maxConnections) {
+        socket->abort(); socket->deleteLater(); return;
+    }
+    ++mRejected;
+    connect(socket, &QObject::destroyed, this, [this, generation] {
+        if (isCurrent(generation) && mRejected > 0) --mRejected;
+    });
+    connect(socket, &QTcpSocket::disconnected, socket, &QObject::deleteLater);
+    const auto r = transportError(503);
+    socket->setReadBufferSize(1024);
+    socket->write(HttpConnection::responseHeader(r, false, false) + r.body);
+    QTimer::singleShot(500, socket, [socket] { socket->abort(); socket->deleteLater(); });
+    socket->disconnectFromHost();
+}
+bool HttpServer::reserveBody(qsizetype increase)
+{
+    if (increase < 0 || mReservedBody > mOptions.maxAggregateBodyBytes ||
+        increase > mOptions.maxAggregateBodyBytes - mReservedBody) return false;
+    mReservedBody += increase;
+    return true;
+}
+void HttpServer::releaseBody(qsizetype bytes)
+{
+    Q_ASSERT(bytes >= 0 && bytes <= mReservedBody);
+    mReservedBody -= bytes;
+}
+void HttpServer::releaseFetch(HttpConnection *connection)
+{
+    if (mFetchOwner == connection) mFetchOwner = nullptr;
+}
+void HttpServer::forget(HttpConnection *connection)
+{
+    releaseFetch(connection);
+    mConnections.remove(connection);
+}
 bool HttpServer::hasActiveSync() const
 {
-    return mSyncService->isSyncing() || (mActivity.isValid() && mActivity.elapsed() < 3000);
+    if (mSyncService && mSyncService->isSyncing()) return true;
+    if (mActivity.isValid() && mActivity.elapsed() < 3000) return true;
+    for (auto *connection : mConnections)
+        if (connection->active()) return true;
+    return false;
 }
-
 void HttpServer::stop()
 {
     if (!mTcpServer) return;
     auto *tcp = mTcpServer;
-    auto *http = mServer;
     mTcpServer = nullptr;
-    mServer = nullptr;
+    ++mGeneration; // queued callbacks cannot enter a later listener generation
     mAddress.clear();
     mPort = 0;
     mActivity.invalidate();
     tcp->close();
-    // Both were parented here; discard the HTTP generation after closing the listener.
-    http->deleteLater();
+    const auto connections = mConnections.values();
+    for (auto *connection : connections) connection->abort();
+    // Pending/rejected sockets still parented to the old listener.
+    for (auto *socket : tcp->findChildren<QTcpSocket *>(QString{}, Qt::FindDirectChildrenOnly))
+        socket->abort();
+    mFetchOwner = nullptr;
+    mRejected = 0;
+    Q_ASSERT(mReservedBody == 0);
     tcp->deleteLater();
     emit stopped();
 }
 
-void HttpServer::setupRoutes()
+HttpResponse HttpServer::transportError(int status)
 {
-    const auto *generation = mServer;
-    // GET /health
-    mServer->route("/health", [this, generation](const QHttpServerRequest &request) {
-        if (generation != mServer) return QHttpServerResponse(QHttpServerResponse::StatusCode::ServiceUnavailable);
-        Q_UNUSED(request)
-        QJsonObject resp = mSyncService->healthCheck();
-        QByteArray body = QJsonDocument(resp).toJson(QJsonDocument::Compact);
-        return QHttpServerResponse("application/json", body);
-    });
+    // These are transport rejections, not completed business operations.
+    // In particular never emit either "同步成功" or legacy discardable ZIP
+    // error messages on framing/overload errors (older Android uses message).
+    QString message;
+    int code = -3;
+    switch (status) {
+    case 413: code = -2; message = QStringLiteral("HTTP 请求体超出传输限制，请重试"); break;
+    case 431: message = QStringLiteral("HTTP 请求头超出限制，请重试"); break;
+    case 414: message = QStringLiteral("HTTP 请求地址超出限制，请重试"); break;
+    case 408: message = QStringLiteral("HTTP 请求超时，请重试"); break;
+    case 417: message = QStringLiteral("HTTP 请求期望不受支持，请重试"); break;
+    case 503: code = -5; message = QStringLiteral("HTTP 服务繁忙或已停止，请稍后重试"); break;
+    default: message = QStringLiteral("HTTP 请求格式无效，请重试"); break;
+    }
+    return jsonResponse(status, QJsonObject{{"code", code}, {"message", message}});
+}
 
-    // POST /sync/submit
-    mServer->route("/sync/submit", [this, generation](const QHttpServerRequest &request) {
-        if (generation != mServer) return QHttpServerResponse(QHttpServerResponse::StatusCode::ServiceUnavailable);
-        if (request.method() != QHttpServerRequest::Method::Post) {
-            return QHttpServerResponse(QHttpServerResponse::StatusCode::MethodNotAllowed);
-        }
+HttpResponse HttpServer::dispatch(const HttpRequest &request, HttpConnection *connection,
+                                  quint64 generation)
+{
+    if (!isCurrent(generation)) return transportError(503);
+    Q_ASSERT(QThread::currentThread() == mSyncService->thread());
+    if (request.path == "/health")
+        return jsonResponse(200, mSyncService->healthCheck());
 
-        QString batchId = request.value("X-Batch-ID");
-        if (batchId.isEmpty()) {
-            QJsonObject err;
-            err["code"] = -3;
-            err["message"] = "缺少 X-Batch-ID Header";
-            return QHttpServerResponse("application/json",
-                                       QJsonDocument(err).toJson(QJsonDocument::Compact),
-                                       QHttpServerResponse::StatusCode::BadRequest);
-        }
+    if (request.path != "/sync/submit" && request.path != "/sync/fetch" &&
+        request.path != "/sync/fetch-index") return {404, "application/x-empty", {}};
+    if (request.method != "POST") return {405, "application/x-empty", {}};
 
+    if (request.path == "/sync/submit") {
+        const QString batchId = QString::fromUtf8(request.headers.value("x-batch-id"));
+        if (batchId.isEmpty())
+            return jsonResponse(400, QJsonObject{{"code", -3},
+                                {"message", QStringLiteral("缺少 X-Batch-ID Header")}});
         mActivity.start();
-        QJsonObject resp = mSyncService->submit(request.body(), batchId);
-        mActivity.start();
+        const auto resp = mSyncService->submit(request.body, batchId);
+        if (isCurrent(generation)) mActivity.start();
+        const int code = resp["code"].toInt();
+        int status = 200;
+        if (code == -6) status = 409;
+        else if (code == -5) status = 429;
+        else if (code == -2 || code == -3) status = 400;
+        else if (code != 0) status = 500;
+        return jsonResponse(status, resp);
+    }
 
-        using SC = QHttpServerResponse::StatusCode;
-        SC httpCode = SC::Ok;
-        int code = resp["code"].toInt();
-        if (code == -6) httpCode = SC::Conflict;
-        else if (code == -5) httpCode = SC::TooManyRequests;
-        else if (code == -2 || code == -3) httpCode = SC::BadRequest;
-        else if (code != 0) httpCode = SC::InternalServerError;
+    const auto doc = QJsonDocument::fromJson(request.body);
+    if (!doc.isObject())
+        return jsonResponse(400, QJsonObject{{"code", -3},
+                            {"message", QStringLiteral("请求体不是有效 JSON")}});
 
-        return QHttpServerResponse("application/json",
-                                   QJsonDocument(resp).toJson(QJsonDocument::Compact),
-                                   httpCode);
-    });
-
-    // POST /sync/fetch
-    mServer->route("/sync/fetch", [this, generation](const QHttpServerRequest &request) {
-        if (generation != mServer) return QHttpServerResponse(QHttpServerResponse::StatusCode::ServiceUnavailable);
-        if (request.method() != QHttpServerRequest::Method::Post) {
-            return QHttpServerResponse(QHttpServerResponse::StatusCode::MethodNotAllowed);
-        }
-
-        QJsonDocument doc = QJsonDocument::fromJson(request.body());
-        if (!doc.isObject()) {
-            QJsonObject err;
-            err["code"] = -3;
-            err["message"] = "请求体不是有效 JSON";
-            return QHttpServerResponse("application/json",
-                                       QJsonDocument(err).toJson(QJsonDocument::Compact),
-                                       QHttpServerResponse::StatusCode::BadRequest);
-        }
-
-        mActivity.start();
-        auto fetchResp = mSyncService->fetch(doc.object());
-        mActivity.start();
-
-        if (fetchResp.httpStatus != 200) {
-            // 按实际语义映射：400 → BadRequest，404 → NotFound，500 → InternalServerError
-            QHttpServerResponse::StatusCode sc = QHttpServerResponse::StatusCode::InternalServerError;
-            if (fetchResp.httpStatus == 400)
-                sc = QHttpServerResponse::StatusCode::BadRequest;
-            else if (fetchResp.httpStatus == 404)
-                sc = QHttpServerResponse::StatusCode::NotFound;
-            return QHttpServerResponse("application/json",
-                                       QJsonDocument(fetchResp.errorJson).toJson(QJsonDocument::Compact), sc);
-        }
-
-        return QHttpServerResponse(fetchResp.contentType.toUtf8(), fetchResp.body);
-    });
-
-    // POST /sync/fetch-index
-    mServer->route("/sync/fetch-index", [this, generation](const QHttpServerRequest &request) {
-        if (generation != mServer) return QHttpServerResponse(QHttpServerResponse::StatusCode::ServiceUnavailable);
-        if (request.method() != QHttpServerRequest::Method::Post) {
-            return QHttpServerResponse(QHttpServerResponse::StatusCode::MethodNotAllowed);
-        }
-
-        QJsonDocument doc = QJsonDocument::fromJson(request.body());
-        if (!doc.isObject()) {
-            QJsonObject err;
-            err["code"] = -3;
-            err["message"] = "请求体不是有效 JSON";
-            return QHttpServerResponse("application/json",
-                                       QJsonDocument(err).toJson(QJsonDocument::Compact),
-                                       QHttpServerResponse::StatusCode::BadRequest);
-        }
-
-        mActivity.start();
-        auto indexResp = mSyncService->fetchIndex(doc.object());
-        mActivity.start();
-
-        if (indexResp.httpStatus != 200) {
-            // 按实际语义映射：400 → BadRequest，404 → NotFound，500 → InternalServerError
-            QHttpServerResponse::StatusCode sc = QHttpServerResponse::StatusCode::InternalServerError;
-            if (indexResp.httpStatus == 400)
-                sc = QHttpServerResponse::StatusCode::BadRequest;
-            else if (indexResp.httpStatus == 404)
-                sc = QHttpServerResponse::StatusCode::NotFound;
-            return QHttpServerResponse("application/json",
-                                       QJsonDocument(indexResp.errorJson).toJson(QJsonDocument::Compact), sc);
-        }
-
-        return QHttpServerResponse(indexResp.contentType.toUtf8(), indexResp.body);
-    });
+    // fetch() builds a ZIP in memory. Allow only one outbound ZIP at once;
+    // avoid accumulating several large bodies behind a stalled reader. A
+    // client may retry this safe, non-mutating operation.
+    if (request.path == "/sync/fetch" && mFetchOwner && mFetchOwner != connection)
+        return transportError(503);
+    if (request.path == "/sync/fetch") mFetchOwner = connection;
+    mActivity.start();
+    auto resp = request.path == "/sync/fetch"
+        ? mSyncService->fetch(doc.object()) : mSyncService->fetchIndex(doc.object());
+    if (isCurrent(generation)) mActivity.start();
+    if (resp.httpStatus != 200) {
+        releaseFetch(connection);
+        const int status = resp.httpStatus == 400 || resp.httpStatus == 404 ? resp.httpStatus : 500;
+        return jsonResponse(status, resp.errorJson);
+    }
+    return {200, resp.contentType.toUtf8(), std::move(resp.body)};
 }
 
 static bool isTunnelAdapter(const QNetworkInterface &iface)

@@ -72,7 +72,6 @@ jobs:
           host: windows
           target: desktop
           arch: win64_msvc2022_64
-          modules: 'qthttpserver qtwebsockets'
 
       - name: Configure, build Release, run CTest and package
         shell: pwsh
@@ -88,8 +87,11 @@ jobs:
           if ($zip.Name -ne $name) { Rename-Item -LiteralPath $zip.FullName -NewName $name }
           $hash = (Get-FileHash "dist/$name" -Algorithm SHA256).Hash.ToLowerInvariant()
           "$hash  $name`n" | Set-Content "dist/$name.sha256" -Encoding ascii -NoNewline
+          $sourceName = "JustDid_v$($env:VERSION)_corresponding-source.zip"
+          $sourceHash = (Get-FileHash "dist/$sourceName" -Algorithm SHA256).Hash.ToLowerInvariant()
+          "$sourceHash  $sourceName`n" | Set-Content "dist/$sourceName.sha256" -Encoding ascii -NoNewline
 
-      - name: Upload only the portable ZIP and checksum
+      - name: Upload portable ZIP, corresponding-source asset and checksums
         id: upload
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
@@ -97,6 +99,8 @@ jobs:
           path: |
             dist/${{ steps.meta.outputs.stem }}.zip
             dist/${{ steps.meta.outputs.stem }}.zip.sha256
+            dist/JustDid_v${{ steps.meta.outputs.version }}_corresponding-source.zip
+            dist/JustDid_v${{ steps.meta.outputs.version }}_corresponding-source.zip.sha256
           if-no-files-found: error
           compression-level: 0
 
@@ -116,7 +120,7 @@ jobs:
       - name: Verify archive and start the unpacked app
         shell: pwsh
         run: |
-          $zip = @(Get-ChildItem -File -Filter '*.zip')
+          $zip = @(Get-ChildItem -File -Filter '*_portable.zip')
           if ($zip.Count -ne 1 -or $zip[0].Name -cnotmatch '^JustDid_v([0-9]+\.[0-9]+\.[0-9]+)(_[a-f0-9]{12})?_portable\.zip$') {
             throw 'Expected one portable ZIP'
           }
@@ -131,7 +135,8 @@ jobs:
             foreach ($entry in $archive.Entries) {
               $path = $entry.FullName.Replace('\','/')
               if (!$path.StartsWith("$root/") -or
-                  $path -match '(^|/)(\.{1,2}|data|just-did-data|logs|qmltooling)(/|$)|:|/(config\.ya?ml|qr_debug\.png|[^/]*\.(log|db|db-shm|db-wal))$') {
+                  $path -match "^$root/(data|just-did-data|logs|qmltooling)(/|$)" -or
+                  $path -match '(^|/)(\.{1,2})(/|$)|:|/(config\.ya?ml|qr_debug\.png|[^/]*\.(log|db|db-shm|db-wal))$') {
                 throw "Unexpected archive entry: $path"
               }
             }
@@ -140,11 +145,16 @@ jobs:
           Expand-Archive -LiteralPath $name -DestinationPath $dest
           $dir = Join-Path $dest $root
           $required = 'JustDid.exe','qml/main.qml','platforms/qwindows.dll','sqldrivers/qsqlite.dll',
-            'Qt6Core.dll','Qt6HttpServer.dll','Qt6WebSockets.dll','Qt6Quick.dll','Qt6Sql.dll',
+            'Qt6Core.dll','Qt6Network.dll','Qt6Quick.dll','Qt6Sql.dll','d3dcompiler_47.dll',
             'msvcp140.dll','vcruntime140.dll','vcruntime140_1.dll'
           foreach ($file in $required) {
             if (!(Test-Path "$dir/$file" -PathType Leaf)) { throw "Missing $file" }
           }
+          $sourceName = "JustDid_v${version}_corresponding-source.zip"
+          $sourceHash = (Get-FileHash $sourceName -Algorithm SHA256).Hash.ToLowerInvariant()
+          if ((Get-Content "$sourceName.sha256" -Raw).Trim() -cne "$sourceHash  $sourceName") { throw 'Corresponding-source checksum mismatch' }
+          python "$dir/licenses/verify-package.py" verify --stage $dir --source-zip $sourceName
+          if ($LASTEXITCODE -ne 0) { throw 'Release inventory or PE dependency verification failed' }
           $exe = Get-Item "$dir/JustDid.exe"
           if ($exe.VersionInfo.FileVersion -ne $version -or $exe.VersionInfo.ProductVersion -ne $version) {
             throw 'Packaged EXE version mismatch'
@@ -197,6 +207,8 @@ jobs:
           [[ "$tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]
           zip="JustDid_${tag}_portable.zip"
           sha256sum "$zip" | cmp - "$zip.sha256"
+          source="JustDid_${tag}_corresponding-source.zip"
+          sha256sum "$source" | cmp - "$source.sha256"
           api="repos/$GITHUB_REPOSITORY"
           existing=$(gh api --paginate "$api/releases?per_page=100" --jq '.[].tag_name')
           if grep -Fxq "$tag" <<< "$existing"; then
@@ -207,20 +219,21 @@ jobs:
           [[ "$remote" == "$BUILT_COMMIT" ]] || { echo "Tag changed during build" >&2; exit 1; }
           notes=$(mktemp)
           trap 'rm -f "$notes"' EXIT
-          if [[ "$tag" == 'v1.2.0' ]]; then
-            gh api -H 'Accept: application/vnd.github.raw+json' \
-              "$api/contents/docs/releases/$tag.md?ref=$BUILT_COMMIT" > "$notes"
-            test -s "$notes"
-          fi
+          # Every new official release uses its exact-version notes from the built commit.
+          gh api -H 'Accept: application/vnd.github.raw+json' \
+            "$api/contents/docs/releases/$tag.md?ref=$BUILT_COMMIT" > "$notes"
+          test -s "$notes"
           hash=$(cut -d' ' -f1 "$zip.sha256")
-          printf '\n### Build verification\n\n- Source: %s\n- SHA-256 (%s): %s\n' "$BUILT_COMMIT" "$zip" "$hash" >> "$notes"
+          source_hash=$(cut -d' ' -f1 "$source.sha256")
+          printf '\n### 构建与校验\n\n- 源提交: %s\n- SHA-256 (%s): %s\n- SHA-256 (%s): %s\n' "$BUILT_COMMIT" "$zip" "$hash" "$source" "$source_hash" >> "$notes"
+          printf '\n- 对应源码、许可证与库替换说明: %s\n' "$source" >> "$notes"
           gh release create "$tag" --repo "$GITHUB_REPOSITORY" --verify-tag --draft \
-            --title "$tag" --notes-file "$notes" "$zip" "$zip.sha256"
+            --title "$tag" --notes-file "$notes" "$zip" "$zip.sha256" "$source" "$source.sha256"
           gh api --paginate "$api/releases?per_page=100" --slurp |
-            jq -e --arg tag "$tag" --arg zip "$zip" '
+            jq -e --arg tag "$tag" --arg zip "$zip" --arg source "$source" '
               [.[][] | select(.tag_name == $tag)] as $matches
               | ($matches | length) == 1
                 and $matches[0].draft == true
                 and ([$matches[0].assets[] | select(.state == "uploaded" and .size > 0) | .name] | sort)
-                    == ([$zip, ($zip + ".sha256")] | sort)
+                    == ([$zip, ($zip + ".sha256"), $source, ($source + ".sha256")] | sort)
             '
