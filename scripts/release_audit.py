@@ -520,8 +520,8 @@ def build(a):
     # themselves are excluded from SPDX verification to avoid circular hashes.
     commit=git_sha(repo)
     dirty=subprocess.check_output(["git","-c",f"safe.directory={repo.as_posix()}","-C",str(repo),
-                                  "status","--porcelain","--untracked-files=normal"],text=True).strip()
-    require(a.local_audit or not dirty,"Official release checkout has uncommitted changes")
+                                  "status","--porcelain=v1","--untracked-files=all"],text=True).strip()
+    require(a.local_audit or not dirty,"Official release checkout has uncommitted changes:\n"+dirty)
     version=re.search(r"project\s*\(\s*JustDid\s+VERSION\s+([0-9.]+)",(repo/"CMakeLists.txt").read_text(encoding="utf-8"),re.I).group(1)
     spdxfiles=[]; rels=[{"spdxElementId":"SPDXRef-DOCUMENT","relationshipType":"DESCRIBES","relatedSpdxElement":"SPDXRef-Package"}]
     sha1s=[]
